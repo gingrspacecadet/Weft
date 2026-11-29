@@ -2,6 +2,8 @@
 //! sampled images, a descriptor set for each draw's buffers. Draws many at once and with a count
 //! a shader wrote where the GPU can, one by one and compacted where it can't.
 
+mod compat;
+
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::ManuallyDrop;
@@ -18,6 +20,23 @@ const SAMPLER_SET: u32 = 2;
 const MAX_MARKS: u32 = 16;
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TextureInfo {
+    layer: u32,
+    pool: u32,
+    scale: [f32; 2],
+    max_lod: u32,
+    extent: u32,
+    padding: [u32; 2],
+}
+
+impl TextureInfo {
+    fn blank() -> Self {
+        Self { layer: 0, pool: 0, scale: [1.0 / 32.0; 2], max_lod: 0, extent: 32, padding: [0; 2] }
+    }
+}
+
 struct Buffer {
     raw: vk::Buffer,
     alloc: Allocation,
@@ -27,11 +46,33 @@ struct Buffer {
 struct Texture {
     image: vk::Image,
     view: vk::ImageView,
-    alloc: Allocation,
+    /// None when the image belongs to a compatibility texture-array pool.
+    alloc: Option<Allocation>,
     desc: TextureDesc,
     layout: vk::ImageLayout,
-    /// Index into the matching bindless array, `u32::MAX` for depth.
+    /// Logical texture ID, or `u32::MAX` for depth.
     index: u32,
+    /// Pool and array layer in compatibility mode; None for standalone/modern images.
+    pool: Option<usize>,
+    layer: u32,
+    format: vk::Format,
+    render: Option<RenderTarget>,
+}
+
+struct RenderTarget {
+    image: vk::Image,
+    view: vk::ImageView,
+    alloc: Allocation,
+    layout: vk::ImageLayout,
+}
+
+struct TexturePool {
+    image: vk::Image,
+    view: vk::ImageView,
+    alloc: Allocation,
+    bucket: u32,
+    mips: u32,
+    free_layers: Vec<u32>,
 }
 
 struct Pipeline {
@@ -45,6 +86,7 @@ struct Pipeline {
 enum Deferred {
     Buffer(vk::Buffer, Allocation),
     Texture(vk::Image, vk::ImageView, Allocation, u32),
+    TextureLayer(usize, u32, vk::ImageView, u32, Option<RenderTarget>),
     Pipeline(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout),
 }
 
@@ -82,6 +124,7 @@ type PassKey = (Option<(vk::Format, vk::AttachmentLoadOp)>, Option<vk::Attachmen
 enum Upload {
     Buffer { src: (u32, u64), dst: u32, offset: u64, size: u64 },
     Texture { src: (u32, u64), dst: u32, mip: u32 },
+    TextureInfo { src: (u32, u64), index: u32 },
     InitTexture(u32),
 }
 
@@ -123,6 +166,16 @@ pub struct VulkanBackend {
     compiling: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     compiled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     allocator: ManuallyDrop<Allocator>,
+    /// False on modern devices; true when fixed texture-array pools replace bindless descriptors.
+    compat: bool,
+    queue_family: u32,
+    compat_surface_format: vk::Format,
+    max_image_array_layers: u32,
+    texture_pools: Vec<Option<TexturePool>>,
+    texture_info_buffer: vk::Buffer,
+    texture_info_alloc: Option<Allocation>,
+    blank_image: vk::Image,
+    blank_alloc: Option<Allocation>,
     swapchain: Option<Swapchain>,
     frames: Vec<Frame>,
     slot: usize,
@@ -149,6 +202,7 @@ pub struct VulkanBackend {
     /// What a freed texture's slot shows until it is taken again: whoever still has its number
     /// samples nothing rather than freed memory (a lost device on Intel, garbage elsewhere).
     blank_view: vk::ImageView,
+    blank_info: TextureInfo,
     capture_requested: bool,
     capture: Option<(vk::Buffer, Allocation, u32, u32, vk::Format)>,
     device_name: String,
@@ -346,7 +400,7 @@ impl VulkanBackend {
                 .filter_map(|e| e.extension_name_as_c_str().ok().map(|n| n.to_owned()))
                 .collect();
             let has_ext = |name: &std::ffi::CStr| available.iter().any(|e| e.as_c_str() == name);
-            let required = [khr::swapchain::NAME, ext::descriptor_indexing::NAME, ext::scalar_block_layout::NAME];
+            let required = [khr::swapchain::NAME];
             let missing: Vec<_> = required
                 .iter()
                 .filter(|&&e| !has_ext(e))
@@ -355,35 +409,50 @@ impl VulkanBackend {
             if !missing.is_empty() {
                 return Err(Error(format!("{device_name} lacks what the game needs: {}", missing.join(", "))));
             }
-            let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut indexing);
-            instance.get_physical_device_properties2(pdev, &mut props2);
-            let images = indexing
-                .max_per_stage_descriptor_update_after_bind_sampled_images
-                .min(indexing.max_descriptor_set_update_after_bind_sampled_images);
-            if images < MAX_TEXTURES {
-                return Err(Error(format!("{device_name} can bind {images} textures at once, the game needs {MAX_TEXTURES}")));
-            }
+            let indexing_api = has_ext(ext::descriptor_indexing::NAME);
+            let images = if indexing_api {
+                let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut indexing);
+                instance.get_physical_device_properties2(pdev, &mut props2);
+                indexing.max_per_stage_descriptor_update_after_bind_sampled_images
+                    .min(indexing.max_descriptor_set_update_after_bind_sampled_images)
+            } else {
+                0
+            };
 
             let mut has16 = vk::PhysicalDevice16BitStorageFeatures::default();
             let mut has_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
             let mut has_scalar = vk::PhysicalDeviceScalarBlockLayoutFeatures::default();
-            let mut has = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut has16)
-                .push_next(&mut has_indexing)
-                .push_next(&mut has_scalar);
+            let mut has = vk::PhysicalDeviceFeatures2::default().push_next(&mut has16);
+            if indexing_api {
+                has = has.push_next(&mut has_indexing);
+            }
+            if has_ext(ext::scalar_block_layout::NAME) {
+                has = has.push_next(&mut has_scalar);
+            }
             instance.get_physical_device_features2(pdev, &mut has);
             let base = has.features;
+            // Descriptor indexing is an optimisation, not a renderer requirement. Haswell's
+            // Vulkan 1.1 driver has image arrays but not the non-uniform descriptor features.
+            let bindless = indexing_api
+                && images >= MAX_TEXTURES
+                && has_indexing.runtime_descriptor_array != vk::FALSE
+                && has_indexing.descriptor_binding_partially_bound != vk::FALSE
+                && has_indexing.descriptor_binding_sampled_image_update_after_bind != vk::FALSE
+                && has_indexing.shader_sampled_image_array_non_uniform_indexing != vk::FALSE
+                && has_scalar.scalar_block_layout != vk::FALSE;
+            let compat = !bindless;
+            if compat {
+                if props.limits.max_per_stage_descriptor_sampled_images < compat::POOL_COUNT as u32
+                    || props.limits.max_descriptor_set_sampled_images < compat::POOL_COUNT as u32
+                    || props.limits.max_image_array_layers < 1
+                {
+                    return Err(Error(format!("{device_name} lacks the descriptor or array-layer limits required by compatibility mode")));
+                }
+                log::info!("{device_name}: descriptor indexing unavailable; using Vulkan texture-array compatibility mode");
+            }
             let missing: Vec<&str> = [
                 ("drawIndirectFirstInstance", base.draw_indirect_first_instance),
-                ("samplerAnisotropy", base.sampler_anisotropy),
-                ("shaderInt16", base.shader_int16),
-                ("storageBuffer16BitAccess", has16.storage_buffer16_bit_access),
-                ("runtimeDescriptorArray", has_indexing.runtime_descriptor_array),
-                ("descriptorBindingPartiallyBound", has_indexing.descriptor_binding_partially_bound),
-                ("descriptorBindingSampledImageUpdateAfterBind", has_indexing.descriptor_binding_sampled_image_update_after_bind),
-                ("shaderSampledImageArrayNonUniformIndexing", has_indexing.shader_sampled_image_array_non_uniform_indexing),
-                ("scalarBlockLayout", has_scalar.scalar_block_layout),
             ]
             .into_iter()
             .filter(|f| f.1 == vk::FALSE)
@@ -400,9 +469,10 @@ impl VulkanBackend {
             let features = vk::PhysicalDeviceFeatures::default()
                 .multi_draw_indirect(multi_draw)
                 .draw_indirect_first_instance(true)
-                .sampler_anisotropy(true)
-                .shader_int16(true);
-            let mut f16 = vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
+                .sampler_anisotropy(base.sampler_anisotropy != vk::FALSE)
+                .shader_int16(base.shader_int16 != vk::FALSE);
+            let mut f16 = vk::PhysicalDevice16BitStorageFeatures::default()
+                .storage_buffer16_bit_access(has16.storage_buffer16_bit_access != vk::FALSE);
             // Texture slots are written while the frame before may still be drawing, which only
             // this makes legal; where it is missing, it was so before too.
             let unused_while_pending = has_indexing.descriptor_binding_update_unused_while_pending != vk::FALSE;
@@ -415,10 +485,15 @@ impl VulkanBackend {
             let mut f_scalar = vk::PhysicalDeviceScalarBlockLayoutFeatures::default().scalar_block_layout(true);
             let mut f2 = vk::PhysicalDeviceFeatures2::default()
                 .features(features)
-                .push_next(&mut f16)
-                .push_next(&mut f_indexing)
-                .push_next(&mut f_scalar);
+                .push_next(&mut f16);
+            if bindless {
+                f2 = f2.push_next(&mut f_indexing).push_next(&mut f_scalar);
+            }
             let mut dev_exts: Vec<_> = required.iter().map(|e| e.as_ptr()).collect();
+            if bindless {
+                dev_exts.push(ext::descriptor_indexing::NAME.as_ptr());
+                dev_exts.push(ext::scalar_block_layout::NAME.as_ptr());
+            }
             if draw_count {
                 dev_exts.push(khr::draw_indirect_count::NAME.as_ptr());
             }
@@ -442,7 +517,7 @@ impl VulkanBackend {
                 .map_err(err("vkCreateDevice"))?;
             let queue = device.get_device_queue(queue_family, 0);
 
-            let allocator = Allocator::new(&AllocatorCreateDesc {
+            let mut allocator = Allocator::new(&AllocatorCreateDesc {
                 instance: instance.clone(),
                 device: device.clone(),
                 physical_device: pdev,
@@ -502,9 +577,10 @@ impl VulkanBackend {
                 });
             }
 
+            let sampler_anisotropy = base.sampler_anisotropy != vk::FALSE;
             let sampler = |filter: vk::Filter, mode: vk::SamplerAddressMode, mips: bool| {
                 // The filtered sampler gets anisotropy: block faces at grazing angles stay sharp.
-                let aniso = filter == vk::Filter::LINEAR && mips;
+                let aniso = sampler_anisotropy && filter == vk::Filter::LINEAR && mips;
                 device.create_sampler(
                     &vk::SamplerCreateInfo::default()
                         .mag_filter(filter)
@@ -526,44 +602,123 @@ impl VulkanBackend {
                 sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE, true).map_err(err("sampler"))?,
             ];
 
-            let mut flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
-            if unused_while_pending {
-                flags |= vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-            }
-            let binding_flags = [flags];
-            let bindings = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(MAX_TEXTURES)
-                .stage_flags(vk::ShaderStageFlags::ALL)];
-            let mut flag_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
-            let global_layout = device
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default()
-                        .bindings(&bindings)
-                        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-                        .push_next(&mut flag_info),
+            let (global_layout, global_pool, global_set, blank_image, blank_view, blank_alloc, texture_info_buffer, texture_info_alloc) = if compat {
+                // One valid 2D-array view fills every unused pool binding until that pool is made.
+                let empty_image = device.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::R8G8B8A8_SRGB)
+                        .extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
                     None,
-                )
-                .map_err(err("global set layout"))?;
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: MAX_TEXTURES }];
-            let global_pool = device
-                .create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .pool_sizes(&sizes)
-                        .max_sets(1)
-                        .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND),
-                    None,
-                )
-                .map_err(err("descriptor pool"))?;
-            let layouts = [global_layout];
-            let global_set = device
-                .allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(global_pool)
-                        .set_layouts(&layouts),
-                )
-                .map_err(err("global set"))?[0];
+                ).map_err(err("compatibility dummy image"))?;
+                let req = device.get_image_memory_requirements(empty_image);
+                let empty_alloc = allocator.allocate(&AllocationCreateDesc {
+                    name: "compatibility dummy image",
+                    requirements: req,
+                    location: MemoryLocation::GpuOnly,
+                    linear: false,
+                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                }).map_err(err("compatibility dummy image allocation"))?;
+                device.bind_image_memory(empty_image, empty_alloc.memory(), empty_alloc.offset()).map_err(err("compatibility dummy image memory"))?;
+                let empty_view = device.create_image_view(&vk::ImageViewCreateInfo::default()
+                    .image(empty_image)
+                    .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                    .format(vk::Format::R8G8B8A8_SRGB)
+                    .subresource_range(color_range(1)), None).map_err(err("compatibility dummy view"))?;
+                let cmd_pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None)
+                    .map_err(err("compatibility dummy command pool"))?;
+                let cmd = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))
+                    .map_err(err("compatibility dummy command buffer"))?[0];
+                device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                    .map_err(err("begin compatibility dummy clear"))?;
+                let to_transfer = [vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(empty_image).subresource_range(color_range(1))];
+                device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(), &[], &[], &to_transfer);
+                device.cmd_clear_color_image(cmd, empty_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [0.0; 4] }, &[color_range(1)]);
+                let to_sample = [vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(empty_image).subresource_range(color_range(1))];
+                device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(), &[], &[], &to_sample);
+                device.end_command_buffer(cmd).map_err(err("end compatibility dummy clear"))?;
+                let cmds = [cmd];
+                let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+                device.queue_submit(queue, &submit, vk::Fence::null()).map_err(err("submit compatibility dummy clear"))?;
+                device.queue_wait_idle(queue).map_err(err("wait compatibility dummy clear"))?;
+                device.destroy_command_pool(cmd_pool, None);
+                let (info_buffer, info_alloc) = raw_buffer(
+                    &device, &mut allocator, compat::INFO_COUNT as u64 * compat::INFO_BYTES as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuOnly, "texture metadata",
+                );
+                let mut bindings: Vec<_> = (0..compat::POOL_COUNT as u32).map(|i| {
+                    vk::DescriptorSetLayoutBinding::default().binding(i)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::ALL)
+                }).collect();
+                bindings.push(vk::DescriptorSetLayoutBinding::default()
+                    .binding(compat::INFO_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
+                let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
+                    .map_err(err("compatibility global set layout"))?;
+                let sizes = [
+                    vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: compat::POOL_COUNT as u32 },
+                    vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
+                ];
+                let pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().pool_sizes(&sizes).max_sets(1), None)
+                    .map_err(err("compatibility descriptor pool"))?;
+                let layouts = [layout];
+                let set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))
+                    .map_err(err("compatibility global set"))?[0];
+                let images = vec![vk::DescriptorImageInfo::default().image_view(empty_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL); compat::POOL_COUNT];
+                let mut writes: Vec<_> = images.iter().enumerate().map(|(i, info)| vk::WriteDescriptorSet::default()
+                    .dst_set(set).dst_binding(i as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(std::slice::from_ref(info))).collect();
+                let buffer_info = [vk::DescriptorBufferInfo { buffer: info_buffer, offset: 0, range: (compat::INFO_COUNT as u64 * compat::INFO_BYTES as u64) }];
+                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(compat::INFO_BINDING)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer_info));
+                device.update_descriptor_sets(&writes, &[]);
+                (layout, pool, set, empty_image, empty_view, Some(empty_alloc), info_buffer, Some(info_alloc))
+            } else {
+                let mut flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+                if unused_while_pending { flags |= vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; }
+                let binding_flags = [flags];
+                let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(MAX_TEXTURES)
+                    .stage_flags(vk::ShaderStageFlags::ALL)];
+                let mut flag_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+                let layout = device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default()
+                    .bindings(&bindings).flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                    .push_next(&mut flag_info), None).map_err(err("global set layout"))?;
+                let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: MAX_TEXTURES }];
+                let pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().pool_sizes(&sizes).max_sets(1)
+                    .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None).map_err(err("descriptor pool"))?;
+                let layouts = [layout];
+                let set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))
+                    .map_err(err("global set"))?[0];
+                (layout, pool, set, vk::Image::null(), vk::ImageView::null(), None, vk::Buffer::null(), None)
+            };
 
             // The samplers, a set of their own (`SAMPLER_SET`): in the textures' set, Mali's driver
             // samples nothing through them. Fixed in the layout, as they never change.
@@ -628,6 +783,15 @@ impl VulkanBackend {
                 compiling: Default::default(),
                 compiled: Default::default(),
                 allocator: ManuallyDrop::new(allocator),
+                compat,
+                queue_family,
+                compat_surface_format: vk::Format::R8G8B8A8_SRGB,
+                max_image_array_layers: props.limits.max_image_array_layers,
+                texture_pools: std::iter::repeat_with(|| None).take(compat::POOL_COUNT).collect(),
+                texture_info_buffer,
+                texture_info_alloc,
+                blank_image,
+                blank_alloc,
                 swapchain: None,
                 frames,
                 slot: 0,
@@ -649,21 +813,43 @@ impl VulkanBackend {
                 samplers,
                 free_tex: Vec::new(),
                 next_tex: 0,
-                blank_view: vk::ImageView::null(),
+                blank_view,
+                blank_info: TextureInfo::blank(),
                 capture_requested: false,
                 capture: None,
-                device_name,
+                device_name: device_name.clone(),
                 queries,
                 ts_period: props.limits.timestamp_period,
                 gpu_times: Vec::new(),
             };
             backend.recreate_swapchain()?;
+            if backend.compat {
+                let surface_format = backend.swapchain.as_ref()
+                    .ok_or_else(|| Error("compatibility renderer could not create a swapchain".into()))?.format;
+                if !matches!(surface_format, vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB) {
+                    return Err(Error(format!("{device_name} exposes no sRGB swapchain format for compatibility rendering")));
+                }
+                let format = backend.instance.get_physical_device_format_properties(backend.pdev, surface_format);
+                let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::TRANSFER_SRC
+                    | vk::FormatFeatureFlags::TRANSFER_DST;
+                if !format.optimal_tiling_features.contains(required) {
+                    return Err(Error(format!("{device_name} cannot sample and render to the selected swapchain format {surface_format:?}")));
+                }
+                backend.compat_surface_format = surface_format;
+            }
             let blank = backend.create_texture(
                 &TextureDesc { width: 1, height: 1, mips: 1, format: Format::Rgba8Srgb, render_target: false },
                 "freed slot",
             );
             backend.write_texture(blank, 0, &[0; 4]);
-            backend.blank_view = backend.textures.get(blank.0).view;
+            if backend.compat {
+                backend.update_texture_info(MAX_TEXTURES, backend.blank_info);
+            }
+            if !backend.compat {
+                backend.blank_view = backend.textures.get(blank.0).view;
+            }
             if backend.draw_count_fn.is_none() {
                 let shader = Shader::from_wgsl("draw compaction", DRAW_COMPACTION).map_err(|e| Error(e.0))?;
                 backend.compaction =
@@ -845,6 +1031,13 @@ impl VulkanBackend {
     }
 
     fn vk_format(&self, f: Format) -> vk::Format {
+        if self.compat {
+            return match f {
+                Format::Depth32 => DEPTH_FORMAT,
+                Format::Surface => self.swapchain.as_ref().map_or(vk::Format::B8G8R8A8_SRGB, |s| s.format),
+                _ => self.compat_surface_format,
+            };
+        }
         match f {
             Format::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
             Format::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
@@ -904,6 +1097,138 @@ impl VulkanBackend {
         for d in deferred {
             self.destroy_now(d);
         }
+    }
+
+    /// Makes the fixed-size texture array for one size bucket. Pools are allocated lazily: an
+    /// unused bucket costs no device memory. Descriptor updates happen only after the queue is
+    /// idle because compatibility descriptors deliberately do not use update-after-bind.
+    fn create_compat_pool(&mut self, pool_index: usize, bucket: u32) -> Result<(), Error> {
+        if self.texture_pools[pool_index].is_some() {
+            return Ok(());
+        }
+        unsafe { self.device.device_wait_idle().map_err(err("waiting before texture-pool creation"))?; }
+        let capacity = compat::pool_capacity(bucket, self.max_image_array_layers);
+        let mips = bucket.trailing_zeros() + 1;
+        let image = unsafe {
+            self.device.create_image(&vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(self.compat_surface_format)
+                .extent(vk::Extent3D { width: bucket, height: bucket, depth: 1 })
+                .mip_levels(mips)
+                .array_layers(capacity)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC), None)
+        }.map_err(err("compatibility texture array"))?;
+        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        let alloc = self.allocator.allocate(&AllocationCreateDesc {
+            name: "compatibility texture array",
+            requirements,
+            location: MemoryLocation::GpuOnly,
+            linear: false,
+            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+        }).map_err(err("compatibility texture array allocation"))?;
+        unsafe { self.device.bind_image_memory(image, alloc.memory(), alloc.offset()).map_err(err("compatibility texture array memory"))?; }
+        let command_pool = unsafe { self.device.create_command_pool(&vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.queue_family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT), None) }
+            .map_err(err("compatibility pool command pool"))?;
+        let command = unsafe { self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }
+            .map_err(err("compatibility pool command buffer"))?[0];
+        unsafe {
+            self.device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(err("begin compatibility pool transition"))?;
+            let barrier = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image).subresource_range(color_range_layers(mips, capacity))];
+            self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &barrier);
+            self.device.end_command_buffer(command).map_err(err("end compatibility pool transition"))?;
+            let commands = [command];
+            let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
+            self.device.queue_submit(self.queue, &submits, vk::Fence::null()).map_err(err("submit compatibility pool transition"))?;
+            self.device.queue_wait_idle(self.queue).map_err(err("wait compatibility pool transition"))?;
+            self.device.destroy_command_pool(command_pool, None);
+        }
+        let view = unsafe { self.device.create_image_view(&vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(self.compat_surface_format)
+            .subresource_range(color_range_layers(mips, capacity)), None) }
+            .map_err(err("compatibility texture array view"))?;
+        let info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+        let write = [vk::WriteDescriptorSet::default().dst_set(self.global_set)
+            .dst_binding(pool_index as u32).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)];
+        unsafe { self.device.update_descriptor_sets(&write, &[]); }
+        let free_layers = (0..capacity).rev().collect();
+        self.texture_pools[pool_index] = Some(TexturePool { image, view, alloc, bucket, mips, free_layers });
+        log::debug!(target: "vulkan", "compatibility texture pool {bucket}x{bucket}: {capacity} layers, {mips} mips");
+        Ok(())
+    }
+
+    /// Render into a private image, then copy it into the sampled array layer at EndPass.
+    /// This avoids a sampled-image view aliasing the active color attachment.
+    fn create_compat_render_target(&mut self, desc: &TextureDesc, label: &str) -> Result<RenderTarget, Error> {
+        let image = unsafe { self.device.create_image(&vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(self.compat_surface_format)
+            .extent(vk::Extent3D { width: desc.width, height: desc.height, depth: 1 })
+            .mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC), None) }
+            .map_err(err("compatibility render target"))?;
+        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        let alloc = self.allocator.allocate(&AllocationCreateDesc {
+            name: label, requirements, location: MemoryLocation::GpuOnly, linear: false,
+            allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+        }).map_err(err("compatibility render target allocation"))?;
+        unsafe { self.device.bind_image_memory(image, alloc.memory(), alloc.offset()).map_err(err("compatibility render target memory"))?; }
+        let view = unsafe { self.device.create_image_view(&vk::ImageViewCreateInfo::default()
+            .image(image).view_type(vk::ImageViewType::TYPE_2D).format(self.compat_surface_format)
+            .subresource_range(color_range(1)), None) }
+            .map_err(err("compatibility render target view"))?;
+        Ok(RenderTarget { image, view, alloc, layout: vk::ImageLayout::UNDEFINED })
+    }
+
+    /// Make the completed render target visible through the fixed texture-array descriptor.
+    unsafe fn copy_compat_render_target(&mut self, cmd: vk::CommandBuffer, id: u32) {
+        let t = self.textures.get(id);
+        let pool = t.pool.expect("compatibility render target is not pooled");
+        let layer = t.layer;
+        let image = t.image;
+        let range = color_layer_range(self.texture_pools[pool].as_ref().unwrap().mips, layer);
+        let (width, height) = (t.desc.width, t.desc.height);
+        let render = t.render.as_ref().expect("compatibility render target has no attachment image");
+        let render_image = render.image;
+        let render_layout = render.layout;
+        unsafe {
+            self.barrier_image(cmd, render_image, color_range(1), render_layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            self.barrier_image(cmd, image, range, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let region = [vk::ImageCopy::default()
+                .src_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .dst_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: layer, layer_count: 1 })
+                .extent(vk::Extent3D { width, height, depth: 1 })];
+            self.device.cmd_copy_image(cmd, render_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+            self.barrier_image(cmd, image, range, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+            self.barrier_image(cmd, render_image, color_range(1), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        }
+        let t = self.textures.get_mut(id);
+        t.layout = vk::ImageLayout::GENERAL;
+        t.render.as_mut().unwrap().layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+    }
+
+    fn update_texture_info(&mut self, index: u32, info: TextureInfo) {
+        let src = self.stage(bytemuck::bytes_of(&info));
+        self.uploads.push(Upload::TextureInfo { src, index });
     }
 
     /// Writes the compiled pipelines out, if any were added: once a frame at most, as a phone's
@@ -1141,6 +1466,22 @@ impl VulkanBackend {
                     self.device.destroy_image(image, None);
                     self.allocator.free(a).ok();
                 }
+                Deferred::TextureLayer(pool, layer, view, index, render) => {
+                    // No descriptor-update-after-bind in this path: wait until every in-flight
+                    // frame has stopped sampling this layer before making it reusable.
+                    self.device.device_wait_idle().ok();
+                    self.device.destroy_image_view(view, None);
+                    if let Some(render) = render {
+                        self.device.destroy_image_view(render.view, None);
+                        self.device.destroy_image(render.image, None);
+                        self.allocator.free(render.alloc).ok();
+                    }
+                    if let Some(p) = self.texture_pools[pool].as_mut() {
+                        p.free_layers.push(layer);
+                    }
+                    self.update_texture_info(index, self.blank_info);
+                    self.free_tex.push(index);
+                }
                 Deferred::Pipeline(p, l, s) => {
                     self.device.destroy_pipeline(p, None);
                     self.device.destroy_pipeline_layout(l, None);
@@ -1280,36 +1621,50 @@ impl VulkanBackend {
                         self.device
                             .cmd_copy_buffer(cmd, chunks[src.0 as usize], b.raw, &region);
                     }
+                    Upload::TextureInfo { src, index } => {
+                        let offset = index as u64 * compat::INFO_BYTES as u64;
+                        let end = offset + compat::INFO_BYTES as u64;
+                        if written.range(..(u32::MAX, end)).next_back().is_some_and(|(&(d, _), &e)| d == u32::MAX && e > offset) {
+                            self.copy_barrier(cmd);
+                            written.clear();
+                        }
+                        written.insert((u32::MAX, offset), end);
+                        let region = [vk::BufferCopy { src_offset: src.1, dst_offset: offset, size: compat::INFO_BYTES as u64 }];
+                        self.device.cmd_copy_buffer(cmd, chunks[src.0 as usize], self.texture_info_buffer, &region);
+                    }
                     Upload::Texture { src, dst, mip } => {
                         let staging = chunks[src.0 as usize];
                         let src = src.1;
                         let Some(Some(t)) = self.textures.items.get(dst as usize) else { continue };
-                        let range = color_range(t.desc.mips);
+                        let range = t.pool.map_or_else(|| color_range(t.desc.mips), |_| color_layer_range(t.desc.mips, t.layer));
                         let (image, layout) = (t.image, t.layout);
-                        self.barrier_image(cmd, image, range, layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                        let pool_texture = t.pool.is_some();
+                        let copy_layout = if pool_texture { vk::ImageLayout::GENERAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
+                        let final_layout = if pool_texture { vk::ImageLayout::GENERAL } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
+                        self.barrier_image(cmd, image, range, layout, copy_layout);
+                        let (width, height, layer) = if let Some(pool) = t.pool {
+                            let bucket = self.texture_pools[pool].as_ref().unwrap().bucket;
+                            ((bucket >> mip).max(1), (bucket >> mip).max(1), t.layer)
+                        } else {
+                            ((t.desc.width >> mip).max(1), (t.desc.height >> mip).max(1), 0)
+                        };
                         let region = [vk::BufferImageCopy::default()
                             .buffer_offset(src)
                             .image_subresource(vk::ImageSubresourceLayers {
                                 aspect_mask: vk::ImageAspectFlags::COLOR,
                                 mip_level: mip,
-                                base_array_layer: 0,
+                                base_array_layer: layer,
                                 layer_count: 1,
                             })
                             .image_extent(vk::Extent3D {
-                                width: (t.desc.width >> mip).max(1),
-                                height: (t.desc.height >> mip).max(1),
+                                width,
+                                height,
                                 depth: 1,
                             })];
                         self.device
-                            .cmd_copy_buffer_to_image(cmd, staging, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
-                        self.barrier_image(
-                            cmd,
-                            image,
-                            range,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        );
-                        self.textures.get_mut(dst).layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                            .cmd_copy_buffer_to_image(cmd, staging, image, copy_layout, &region);
+                        self.barrier_image(cmd, image, range, copy_layout, final_layout);
+                        self.textures.get_mut(dst).layout = final_layout;
                     }
                     Upload::InitTexture(id) => {
                         let Some(Some(t)) = self.textures.items.get(id as usize) else { continue };
@@ -1320,7 +1675,7 @@ impl VulkanBackend {
                         let (range, new) = if depth {
                             (depth_range(), vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                         } else {
-                            (color_range(t.desc.mips), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            (t.pool.map_or_else(|| color_range(t.desc.mips), |pool| color_layer_range(self.texture_pools[pool].as_ref().unwrap().mips, t.layer)), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                         };
                         let image = t.image;
                         self.barrier_image(cmd, image, range, vk::ImageLayout::UNDEFINED, new);
@@ -1339,6 +1694,26 @@ fn color_range(mips: u32) -> vk::ImageSubresourceRange {
         base_mip_level: 0,
         level_count: mips,
         base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
+fn color_range_layers(mips: u32, layers: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: mips,
+        base_array_layer: 0,
+        layer_count: layers,
+    }
+}
+
+fn color_layer_range(mips: u32, layer: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: mips,
+        base_array_layer: layer,
         layer_count: 1,
     }
 }
@@ -1425,6 +1800,102 @@ fn non_uniform_samples(words: &mut Vec<u32>) {
     words.splice(first..first, new);
 }
 
+/// Removes `ArrayStride` from arrays used only in Workgroup storage. Naga's SPIR-V
+/// output may carry an explicit stride on these arrays, but Vulkan forbids explicit
+/// layout decorations on Workgroup variables. Buffer-interface arrays keep their stride.
+fn strip_workgroup_array_strides(words: &mut Vec<u32>) {
+    const OP_DECORATE: u32 = 71;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const DECORATION_ARRAY_STRIDE: u32 = 6;
+    const STORAGE_WORKGROUP: u32 = 4;
+    const STORAGE_UNIFORM: u32 = 2;
+    const STORAGE_PUSH_CONSTANT: u32 = 9;
+    const STORAGE_BUFFER: u32 = 12;
+
+    fn collect_arrays(
+        ty: u32,
+        arrays: &[(u32, u32)],
+        structs: &[(u32, Vec<u32>)],
+        found: &mut Vec<u32>,
+        seen: &mut Vec<u32>,
+    ) {
+        if seen.contains(&ty) {
+            return;
+        }
+        seen.push(ty);
+        if let Some((_, element)) = arrays.iter().find(|(id, _)| *id == ty) {
+            found.push(ty);
+            collect_arrays(*element, arrays, structs, found, seen);
+        } else if let Some((_, members)) = structs.iter().find(|(id, _)| *id == ty) {
+            for &member in members {
+                collect_arrays(member, arrays, structs, found, seen);
+            }
+        }
+    }
+
+    let mut arrays = Vec::new();
+    let mut structs = Vec::new();
+    let mut pointers = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        if count == 0 || at + count > words.len() {
+            return;
+        }
+        let op = words[at] & 0xffff;
+        let operands = &words[at + 1..at + count];
+        match op {
+            OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if operands.len() >= 2 => {
+                arrays.push((operands[0], operands[1]));
+            }
+            OP_TYPE_STRUCT if !operands.is_empty() => {
+                structs.push((operands[0], operands[1..].to_vec()));
+            }
+            OP_TYPE_POINTER if operands.len() == 3 => {
+                pointers.push((operands[1], operands[2]));
+            }
+            _ => {}
+        }
+        at += count;
+    }
+
+    let mut workgroup_arrays = Vec::new();
+    let mut interface_arrays = Vec::new();
+    for (storage, pointee) in pointers {
+        if storage == STORAGE_WORKGROUP {
+            let mut seen = Vec::new();
+            collect_arrays(pointee, &arrays, &structs, &mut workgroup_arrays, &mut seen);
+        } else if matches!(storage, STORAGE_UNIFORM | STORAGE_PUSH_CONSTANT | STORAGE_BUFFER) {
+            let mut seen = Vec::new();
+            collect_arrays(pointee, &arrays, &structs, &mut interface_arrays, &mut seen);
+        }
+    }
+    workgroup_arrays.retain(|id| !interface_arrays.contains(id));
+    if workgroup_arrays.is_empty() {
+        return;
+    }
+
+    let mut output = Vec::with_capacity(words.len());
+    output.extend_from_slice(&words[..5]);
+    at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let op = words[at] & 0xffff;
+        let remove = op == OP_DECORATE
+            && count == 4
+            && words[at + 2] == DECORATION_ARRAY_STRIDE
+            && workgroup_arrays.contains(&words[at + 1]);
+        if !remove {
+            output.extend_from_slice(&words[at..at + count]);
+        }
+        at += count;
+    }
+    *words = output;
+}
+
 fn compare_op(c: Compare) -> vk::CompareOp {
     match c {
         Compare::Always => vk::CompareOp::ALWAYS,
@@ -1439,22 +1910,46 @@ impl VulkanBackend {
     fn spirv(&self, shader: &Shader, stage: naga::ShaderStage, entry: &str) -> Result<vk::ShaderModule, Error> {
         let mut options = naga::back::spv::Options::default();
         options.lang_version = (1, 3);
-        // The prelude's samplers, group 0 bindings 1 to 4, are a set of their own here.
-        for binding in 1..5 {
+        // In compatibility mode the pool bindings occupy 0..8 and samplers move to 16..20.
+        let sampler_base = if self.compat { compat::SAMPLER_BINDING_BASE } else { 1 };
+        for binding in 0..4 {
             options.binding_map.insert(
-                naga::ResourceBinding { group: 0, binding },
-                naga::back::spv::BindingInfo { descriptor_set: SAMPLER_SET, binding: binding - 1, binding_array_size: None },
+                naga::ResourceBinding { group: 0, binding: sampler_base + binding },
+                naga::back::spv::BindingInfo { descriptor_set: SAMPLER_SET, binding, binding_array_size: None },
             );
         }
         options.force_loop_bounding = false;
+        let compat_module = if self.compat {
+            let source = compat::shader_source(shader.source()).map_err(Error)?;
+            let module = naga::front::wgsl::parse_str(&source)
+                .map_err(|e| Error(format!("compatibility WGSL for {entry}: {}", e.emit_to_string(&source))))?;
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .map_err(|e| Error(format!("compatibility shader {entry}: {}", e.emit_to_string(&source))))?;
+            Some((module, info))
+        } else {
+            None
+        };
+        let (module, info) = compat_module.as_ref().map_or((&shader.module, &shader.info), |(m, i)| (m, i));
         let mut words = naga::back::spv::write_vec(
-            &shader.module,
-            &shader.info,
+            module,
+            info,
             &options,
             Some(&naga::back::spv::PipelineOptions { shader_stage: stage, entry_point: entry.to_string() }),
         )
         .map_err(|e| Error(format!("SPIR-V for {entry}: {e}")))?;
-        non_uniform_samples(&mut words);
+        if !self.compat { non_uniform_samples(&mut words); }
+        strip_workgroup_array_strides(&mut words);
+        if let Some(dir) = std::env::var_os("WEFT_SPIRV_DUMP") {
+            let dir = std::path::PathBuf::from(dir);
+            let path = dir.join(format!("{entry}.spv"));
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes)) {
+                log::warn!(target: "vulkan", "could not dump SPIR-V for {entry} to {}: {e}", path.display());
+            } else {
+                log::info!(target: "vulkan", "dumped SPIR-V for {entry} to {}", path.display());
+            }
+        }
         unsafe {
             self.device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
@@ -1626,6 +2121,51 @@ impl Backend for VulkanBackend {
     fn create_texture(&mut self, desc: &TextureDesc, label: &str) -> TextureId {
         let format = self.vk_format(desc.format);
         let depth = desc.format == Format::Depth32;
+        if self.compat && !depth {
+            assert!(desc.format != Format::Rgba16Float, "Rgba16Float textures are not supported by the Vulkan compatibility renderer yet");
+            assert!(desc.width <= 4096 && desc.height <= 4096, "compatibility textures are limited to 4096x4096 (got {}x{})", desc.width, desc.height);
+            let (pool_index, bucket) = compat::pool_for(desc);
+            assert!(desc.width > 0 && desc.height > 0, "compatibility textures must have nonzero dimensions");
+            assert!(desc.mips > 0 && desc.mips <= bucket.trailing_zeros() + 1, "texture mip count exceeds its compatibility pool");
+            self.create_compat_pool(pool_index, bucket).unwrap_or_else(|e| panic!("creating texture pool for {label}: {e}"));
+            let (image, layer, format) = {
+                let pool = self.texture_pools[pool_index].as_mut().unwrap();
+                let layer = pool.free_layers.pop().unwrap_or_else(|| panic!(
+                    "compatibility texture pool {bucket}x{bucket} is full ({} layers); reduce active textures on this GPU",
+                    pool.free_layers.len()
+                ));
+                (pool.image, layer, self.compat_surface_format)
+            };
+            let view = unsafe { self.device.create_image_view(&vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(color_layer_range(1, layer)), None) }
+                .unwrap_or_else(|e| panic!("creating compatibility texture view {label}: {e:?}"));
+            let index = self.free_tex.pop().unwrap_or_else(|| {
+                self.next_tex += 1;
+                self.next_tex - 1
+            });
+            assert!(index < MAX_TEXTURES, "more than {MAX_TEXTURES} compatibility textures");
+            let render = if desc.render_target {
+                Some(self.create_compat_render_target(desc, label).unwrap_or_else(|e| panic!("creating compatibility render target {label}: {e}")))
+            } else { None };
+            let id = self.textures.insert(Texture {
+                image, view, alloc: None, desc: desc.clone(), layout: vk::ImageLayout::GENERAL,
+                index, pool: Some(pool_index), layer, format, render,
+            });
+            let info = TextureInfo {
+                layer,
+                pool: pool_index as u32,
+                scale: [desc.width as f32 / bucket as f32, desc.height as f32 / bucket as f32],
+                max_lod: if desc.render_target { 0 } else { desc.mips.saturating_sub(1) },
+                extent: bucket,
+                padding: [0; 2],
+            };
+            self.update_texture_info(index, info);
+            self.uploads.push(Upload::InitTexture(id));
+            return TextureId(id);
+        }
         let usage = if depth {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
         } else {
@@ -1700,13 +2240,25 @@ impl Backend for VulkanBackend {
             };
             let id = self
                 .textures
-                .insert(Texture { image, view, alloc, desc: desc.clone(), layout: vk::ImageLayout::UNDEFINED, index });
+                .insert(Texture { image, view, alloc: Some(alloc), desc: desc.clone(), layout: vk::ImageLayout::UNDEFINED, index, pool: None, layer: 0, format, render: None, });
             self.uploads.push(Upload::InitTexture(id));
             TextureId(id)
         }
     }
 
     fn write_texture(&mut self, texture: TextureId, mip: u32, data: &[u8]) {
+        let padded;
+        let data = if self.compat {
+            let t = self.textures.get(texture.0);
+            let (pool, desc) = (t.pool.expect("compatibility texture has no pool"), t.desc.clone());
+            let bucket = self.texture_pools[pool].as_ref().unwrap().bucket;
+            let bgra = self.compat_surface_format == vk::Format::B8G8R8A8_SRGB;
+            let srgb = matches!(self.compat_surface_format, vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB);
+            padded = compat::pad_texture(&desc, bucket, mip, data, bgra, srgb);
+            padded.as_slice()
+        } else {
+            data
+        };
         let src = self.stage(data);
         self.uploads
             .push(Upload::Texture { src, dst: texture.0, mip });
@@ -1723,9 +2275,14 @@ impl Backend for VulkanBackend {
             self.uploads.retain(|u| match u {
                 Upload::Texture { dst, .. } => *dst != texture.0,
                 Upload::InitTexture(id) => *id != texture.0,
+                Upload::TextureInfo { index, .. } => *index != t.index,
                 Upload::Buffer { .. } => true,
             });
-            self.defer(Deferred::Texture(t.image, t.view, t.alloc, t.index));
+            if let Some(pool) = t.pool {
+                self.defer(Deferred::TextureLayer(pool, t.layer, t.view, t.index, t.render));
+            } else {
+                self.defer(Deferred::Texture(t.image, t.view, t.alloc.expect("standalone texture allocation"), t.index));
+            }
         }
     }
 
@@ -1878,26 +2435,32 @@ impl Backend for VulkanBackend {
         // The pipeline itself goes: what stays is the driver's compiled code in the cache, which a
         // layout made alike finds again.
         self.compile_threads
-            .push(std::thread::spawn(move || unsafe {
-                let started = std::time::Instant::now();
-                let stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(cs)
-                    .name(&entry);
-                let info = vk::ComputePipelineCreateInfo::default()
-                    .stage(stage)
-                    .layout(layout);
-                match device.create_compute_pipelines(cache, &[info], None) {
-                    Ok(p) => device.destroy_pipeline(p[0], None),
-                    Err((_, e)) => log::warn!("compiling {label} ahead: {e:?}"),
-                }
-                device.destroy_shader_module(cs, None);
-                device.destroy_pipeline_layout(layout, None);
-                device.destroy_descriptor_set_layout(set_layout, None);
-                log::info!("compiled {label} in {:.1} s", started.elapsed().as_secs_f32());
-                done.store(true, Ordering::Relaxed);
-                left.fetch_sub(1, Ordering::SeqCst);
-            }));
+            .push(
+                std::thread::Builder::new()
+                    .name(format!("vk-precompile-{label}"))
+                    .spawn(move || unsafe {
+                        let started = std::time::Instant::now();
+                        let stage = vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(cs)
+                            .name(&entry);
+                        let info = vk::ComputePipelineCreateInfo::default()
+                            .stage(stage)
+                            .layout(layout);
+                        log::info!("precompiling compute pipeline '{label}'");
+                        match device.create_compute_pipelines(cache, &[info], None) {
+                            Ok(p) => device.destroy_pipeline(p[0], None),
+                            Err((_, e)) => log::warn!("compiling {label} ahead: {e:?}"),
+                        }
+                        device.destroy_shader_module(cs, None);
+                        device.destroy_pipeline_layout(layout, None);
+                        device.destroy_descriptor_set_layout(set_layout, None);
+                        log::info!("compiled {label} in {:.1} s", started.elapsed().as_secs_f32());
+                        done.store(true, Ordering::Relaxed);
+                        left.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .expect("spawning Vulkan pipeline precompiler"),
+            );
     }
 
     fn compiling(&self) -> bool {
@@ -2019,35 +2582,38 @@ impl Backend for VulkanBackend {
                         let mut extent = sc_extent;
                         let mut color_att = None;
                         if let Some((target, clear)) = color {
-                            let (image, view, old) = match target {
+                            let (image, view, old, range, format) = match target {
                                 Target::Surface => {
                                     let sc = self.swapchain.as_mut().unwrap();
                                     let old = sc.layouts[image_index as usize];
                                     sc.layouts[image_index as usize] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                                    (sc_image, sc_view, old)
+                                    (sc_image, sc_view, old, color_range(1), sc.format)
                                 }
                                 Target::Texture(t) => {
                                     let tex = self.textures.get_mut(t.0);
                                     extent = vk::Extent2D { width: tex.desc.width, height: tex.desc.height };
-                                    let old = tex.layout;
-                                    tex.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
                                     in_pass_targets.push(t.0);
-                                    (tex.image, tex.view, old)
+                                    if self.compat {
+                                        let render = tex.render.as_mut().expect("compatibility color target has no attachment image");
+                                        let old = render.layout;
+                                        render.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                                        (render.image, render.view, old, color_range(1), tex.format)
+                                    } else {
+                                        let old = tex.layout;
+                                        tex.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                                        (tex.image, tex.view, old, color_range(1), tex.format)
+                                    }
                                 }
                             };
                             let old = if clear.is_some() { vk::ImageLayout::UNDEFINED } else { old };
                             // Also when the layout stays: a pass loading what the last one wrote.
-                            self.barrier_image(cmd, image, color_range(1), old, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                            self.barrier_image(cmd, image, range, old, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
                             let load = if clear.is_some() {
                                 vk::AttachmentLoadOp::CLEAR
                             } else if old == vk::ImageLayout::UNDEFINED {
                                 vk::AttachmentLoadOp::DONT_CARE
                             } else {
                                 vk::AttachmentLoadOp::LOAD
-                            };
-                            let format = match target {
-                                Target::Surface => self.swapchain.as_ref().unwrap().format,
-                                Target::Texture(t) => self.vk_format(self.textures.get(t.0).desc.format),
                             };
                             color_att = Some((view, format, load, clear.unwrap_or_default()));
                         }
@@ -2110,15 +2676,13 @@ impl Backend for VulkanBackend {
                     Cmd::EndPass => {
                         self.device.cmd_end_render_pass(cmd);
                         for t in in_pass_targets.drain(..) {
-                            let image = self.textures.get(t).image;
-                            self.barrier_image(
-                                cmd,
-                                image,
-                                color_range(1),
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            );
-                            self.textures.get_mut(t).layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                            if self.compat {
+                                self.copy_compat_render_target(cmd, t);
+                            } else {
+                                let image = self.textures.get(t).image;
+                                self.barrier_image(cmd, image, color_range(1), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                self.textures.get_mut(t).layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                            }
                         }
                     }
                     Cmd::SetPipeline(p) => {
@@ -2366,9 +2930,30 @@ impl Drop for VulkanBackend {
             for i in 0..self.textures.items.len() as u32 {
                 if let Some(t) = self.textures.remove(i) {
                     self.device.destroy_image_view(t.view, None);
-                    self.device.destroy_image(t.image, None);
-                    self.allocator.free(t.alloc).ok();
+                    if t.pool.is_none() {
+                        self.device.destroy_image(t.image, None);
+                        if let Some(alloc) = t.alloc { self.allocator.free(alloc).ok(); }
+                    }
+                    if let Some(render) = t.render {
+                        self.device.destroy_image_view(render.view, None);
+                        self.device.destroy_image(render.image, None);
+                        self.allocator.free(render.alloc).ok();
+                    }
                 }
+            }
+            for pool in self.texture_pools.iter_mut().filter_map(Option::take) {
+                self.device.destroy_image_view(pool.view, None);
+                self.device.destroy_image(pool.image, None);
+                self.allocator.free(pool.alloc).ok();
+            }
+            if self.texture_info_buffer != vk::Buffer::null() {
+                self.device.destroy_buffer(self.texture_info_buffer, None);
+                if let Some(alloc) = self.texture_info_alloc.take() { self.allocator.free(alloc).ok(); }
+            }
+            if self.blank_image != vk::Image::null() {
+                self.device.destroy_image_view(self.blank_view, None);
+                self.device.destroy_image(self.blank_image, None);
+                if let Some(alloc) = self.blank_alloc.take() { self.allocator.free(alloc).ok(); }
             }
             for i in 0..self.pipelines.items.len() as u32 {
                 if let Some(p) = self.pipelines.remove(i) {

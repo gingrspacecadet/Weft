@@ -9,6 +9,10 @@ pub struct Shader {
     pub push_constant_size: u32,
     /// Group 1 bindings: (binding, kind).
     pub buffers: Vec<(u32, BufferKind)>,
+    /// The original source body, without the renderer prelude. Kept so a backend
+    /// can build the descriptor-indexing-free atlas variant on demand.
+    source: String,
+    name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +34,27 @@ impl std::fmt::Display for ShaderError {
 impl Shader {
     /// `name` only shows up in error messages.
     pub fn from_wgsl(name: &str, source: &str) -> Result<Shader, ShaderError> {
-        let full = format!("{}\n{}", crate::PRELUDE, source);
-        let prelude_lines = crate::PRELUDE.lines().count() + 1;
+        Self::parse(name, source, crate::PRELUDE, source)
+    }
+
+    /// Builds a shader variant which replaces `textures[index]` sampling with
+    /// format-pool atlas sampling. This variant needs only ordinary storage
+    /// buffers and 2D-array textures, not descriptor indexing or bindless
+    /// texture arrays. Backends should use it only when their texture backend
+    /// supplies the atlas bindings described by `atlas_shader::PRELUDE`.
+    pub fn atlas_variant(&self) -> Result<Shader, ShaderError> {
+        let rewritten = crate::atlas_shader::rewrite_texture_samples(&self.source);
+        Self::parse(&self.name, &rewritten, crate::atlas_shader::PRELUDE, &self.source)
+    }
+
+    /// Original WGSL body without the renderer prelude, for backend-specific shader variants.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    fn parse(name: &str, source: &str, prelude: &str, original_source: &str) -> Result<Shader, ShaderError> {
+        let full = format!("{}\n{}", prelude, source);
+        let prelude_lines = prelude.lines().count() + 1;
         let module = naga::front::wgsl::parse_str(&full).map_err(|e| {
             let msg = e.emit_to_string(&full);
             ShaderError(format!("{name}: {} (line numbers include {prelude_lines} prelude lines)", msg))
@@ -64,6 +87,14 @@ impl Shader {
         }
         buffers.sort_by_key(|b| b.0);
 
-        Ok(Shader { module, info, hash: weft_noise::fnv(full.as_bytes()), push_constant_size, buffers })
+        Ok(Shader {
+            module,
+            info,
+            hash: weft_noise::fnv(full.as_bytes()),
+            push_constant_size,
+            buffers,
+            source: original_source.to_owned(),
+            name: name.to_owned(),
+        })
     }
 }

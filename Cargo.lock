@@ -5364,6 +5364,7 @@ version = "26.11.5"
 dependencies = [
  "ash",
  "ash-window",
+ "bytemuck",
  "gpu-allocator",
  "log",
  "naga",

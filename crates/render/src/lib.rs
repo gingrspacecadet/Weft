@@ -1,10 +1,16 @@
 //! Backend-neutral rendering interface. Only crates under `backends/` talk to a graphics API.
 //!
-//! Model: no vertex buffers (shaders pull from storage buffers), all sampled textures live in a
-//! global bindless table (group 0), per-draw buffers are group 1, small per-draw data may go
-//! through push constants (`var<immediate>`). Shaders are WGSL, prefixed with [`PRELUDE`].
+//! Model: no vertex buffers (shaders pull from storage buffers), per-draw buffers are group 1,
+//! and small per-draw data may go through push constants (`var<immediate>`). The modern shader
+//! prelude uses a bindless texture table; compatibility backends can compile an atlas variant
+//! while keeping the same logical texture handles.
 
+mod atlas;
+mod atlas_shader;
 mod shader;
+
+pub use atlas::{AtlasAllocation, AtlasMipRect, TextureAtlas};
+pub use atlas_shader::{AtlasPool, AtlasTextureInfo, ATLAS_PAGE_SIZE};
 
 pub use shader::{BufferKind, Shader, ShaderError};
 
