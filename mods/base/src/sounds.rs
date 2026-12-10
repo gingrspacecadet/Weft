@@ -5,6 +5,7 @@ use base_api::biomes::*;
 use weft_sdk::*;
 
 static SHEEP: Music = Music::named("sheep");
+static IDYLL: Music = Music::named("idyll");
 static CRICKETS: Music = Music::named("crickets");
 static DAY_FOREST: Music = Music::named("day_forest");
 static LIGHT_RAIN: Music = Music::named("light_rain");
@@ -60,8 +61,12 @@ pub fn register(r: &mut Registry) {
             .volume(0.6)
             .pitch(0.5, 0.55);
     }
-    r.music(&SHEEP)
-        .tracks(&["music/418DreamingSheep"])
+    // r.music(&SHEEP)
+    //     .tracks(&["music/418DreamingSheep"])
+    //     .when(&conditions::SURFACE);
+
+    r.music(&IDYLL)
+        .tracks(&["music/Idyll"])
         .when(&conditions::SURFACE);
 
     r.music(&CRICKETS)
