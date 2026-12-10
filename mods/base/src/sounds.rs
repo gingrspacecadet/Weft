@@ -61,9 +61,9 @@ pub fn register(r: &mut Registry) {
             .volume(0.6)
             .pitch(0.5, 0.55);
     }
-    // r.music(&SHEEP)
-    //     .tracks(&["music/418DreamingSheep"])
-    //     .when(&conditions::SURFACE);
+    r.music(&SHEEP)
+        .tracks(&["music/418DreamingSheep"])
+        .when(&conditions::SURFACE);
 
     r.music(&IDYLL)
         .tracks(&["music/Idyll"])
