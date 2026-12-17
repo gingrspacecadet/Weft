@@ -16,6 +16,10 @@
 - `.tag("no_breath_bubbles")` disables the ambient breathing particles under liquids
 - `animations(..)`
 
+### Appearance variants
+
+Use `w.set_appearance(id, Some("orchard:winter_deer"))` to draw a mob as another registered kind while keeping its identity and behavior. Choose the variant at spawn or change it during play. Pass `None` to restore the original appearance. To keep a choice across loads, store it in a saved component and reapply it on load.
+
 ## Callbacks
 
 - `on_tick`: every entity of the kind at once, once per tick

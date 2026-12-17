@@ -1168,7 +1168,7 @@ impl Registry {
             reg: self,
             e: crate::entry::Entry::of(block),
             turns: None,
-            axis: false,
+            axis: None,
             props: Vec::new(),
             looks: None,
             keyed: Vec::new(),
@@ -1863,6 +1863,17 @@ macro_rules! state_setters {
         pub fn hitbox(self, min: [f32; 3], max: [f32; 3]) -> Self {
             self.push(&bc::HITBOX, [min[0], min[1], min[2], max[0], max[1], max[2]])
         }
+
+        /// Override physical collision without changing the shape used for picking or placement.
+        /// In sixteenths, e.g. a fence can stop bodies up to y=24.
+        pub fn collision_box(self, min: [f32; 3], max: [f32; 3]) -> Self {
+            self.push(&bc::COLLISION_BOX, [min[0], min[1], min[2], max[0], max[1], max[2]])
+        }
+
+        /// Let a third-person camera pass through this state.
+        pub fn camera_through(self) -> Self {
+            self.tag(abi::comp::block::CAMERA_THROUGH)
+        }
         /// A solid cylinder centered in its cell, along the model's north-south axis.
         /// Radius and half length are in blocks. Reserve every extra cell of its bounds with
         /// `cells`. Grip is the friction coefficient for rolling contact on an assembled body.
@@ -1955,7 +1966,7 @@ pub struct BlockBuilder<'a> {
     /// How each state is turned by its properties (`facing`, `axis`, `attach` and `front`).
     turns: Option<fn(&Props) -> crate::Orientation>,
     /// `.axis()`: placed along the face clicked.
-    axis: bool,
+    axis: Option<crate::Toward>,
     /// Its own properties (an edit's: those it adds), for `.states(..)` and placing.
     props: Vec<(String, Vec<String>)>,
     looks: Option<Box<dyn for<'s> Fn(&Props, State<'s>) -> State<'s>>>,
@@ -2268,6 +2279,17 @@ impl<'a> BlockBuilder<'a> {
         self.set_text(&c::AMBIENT_PARTICLE, &kinds)
     }
 
+    /// Whether to show the normal placement outline over this block. Receives the
+    /// clicked state, stack, face and sneak key. Keep this consistent with on_use.
+    pub fn preview_placement(self, f: impl Fn(u32, abi::ItemStack, u8, bool) -> bool + Send + Sync + 'static) -> Self {
+        self.set(
+            &bc::PREVIEW_PLACEMENT,
+            callback(move |a: &mut abi::PreviewPlacement| {
+                a.show = f(a.state, a.item, a.face, a.sneaking != 0) as u8;
+            }),
+        )
+    }
+
     pub fn on_use(self, f: impl Fn(&mut Use) -> bool + Send + Sync + 'static) -> Self {
         let cb = callback(move |a: &mut abi::UseArgs| {
             let handled = f(Use::wrap(a));
@@ -2467,8 +2489,13 @@ impl<'a> BlockBuilder<'a> {
 
     /// An `axis` property (`y`, `x`, `z`), set along the face clicked, its model written standing
     /// up and laid that way (a log): `p.get("axis")` in `.states`.
-    pub fn axis(mut self) -> Self {
-        self.axis = true;
+    pub fn axis(self) -> Self {
+        self.axis_toward(crate::Toward::Face)
+    }
+
+    /// Use the same direction rules as `facing`, reducing opposite faces to one axis.
+    pub fn axis_toward(mut self, toward: crate::Toward) -> Self {
+        self.axis = Some(toward);
         self.turns = Some(|p| crate::Orientation::axis(p.get("axis")));
         self.prop("axis", ["y", "x", "z"])
     }
@@ -2520,6 +2547,11 @@ impl<'a> BlockBuilder<'a> {
     /// Always gives full power to what is next to it.
     pub fn signal_constant(self) -> Self {
         self.signal_props(abi::signal_kind::SWITCH, 0, false, false)
+    }
+
+    /// A source with no power property. Drive its output with World::set_signal.
+    pub fn signal_manual(self) -> Self {
+        self.signal_constant().tag(abi::comp::block::MANUAL_SIGNAL)
     }
     /// A lever or button: goes on the clicked face; its `power` property (`off`, `on`) gives full
     /// power around it and strongly into the block it is on.
@@ -2730,7 +2762,7 @@ impl BlockBuilder<'_> {
         }
         let attaches = signal.is_some_and(|b| b.attaches);
         let switch = signal.is_some_and(|b| b.kind == abi::signal_kind::SWITCH);
-        if self.facing.is_some() || self.placement.is_some() || attaches || self.axis || self.sides.is_some() {
+        if self.facing.is_some() || self.placement.is_some() || attaches || self.axis.is_some() || self.sides.is_some() {
             let (facing, axis, sides, user) = (self.facing, self.axis, self.sides, self.placement.take());
             let defaults = Props {
                 values: self
@@ -2753,8 +2785,9 @@ impl BlockBuilder<'_> {
                         p.set(d.name(), if d == on { "true" } else { "false" });
                     }
                 }
-                if axis {
-                    p.set("axis", ["x", "y", "z"][a.face as usize / 2 % 3]);
+                if let Some(toward) = axis {
+                    let dir = toward.choose(crate::Facings::ALL, a.face, a.look, a.hit);
+                    p.set("axis", ["x", "y", "z"][dir.face() as usize / 2]);
                 }
                 if attaches {
                     let attach = back;
@@ -2874,6 +2907,7 @@ impl ItemBuilder<'_> {
             LOOKS.with(|l| {
                 *l.borrow_mut() = v;
                 let l = l.borrow();
+                a.hidden_bones = Str::new(&l.hidden_bones);
                 (a.model, a.texture, a.worn_model, a.worn_texture) =
                     (Str::new(&l.model), Str::new(&l.texture), Str::new(&l.worn_model), Str::new(&l.worn_texture));
             });
@@ -2981,11 +3015,16 @@ impl ItemBuilder<'_> {
     pub fn no_creative_break(self) -> Self {
         self.tag(abi::comp::NO_CREATIVE_BREAK)
     }
+
+    /// Try item use before block interaction. Returning false lets the block handle it.
+    pub fn use_first(self) -> Self {
+        self.tag(abi::comp::USE_FIRST)
+    }
     /// Takes effect after holding the use button this many ticks (food 32), slowing the player down.
     pub fn use_ticks(self, ticks: u32) -> Self {
         self.set(&c::USE_TICKS, ticks)
     }
-    /// Held as long as the use button is, slowing the player down, with nothing at the end:
+    /// Held until released. An optional `on_use` runs once when holding begins, and
     /// `on_release` says what letting go does after how long (a bow, a charged spear).
     pub fn use_until_released(self) -> Self {
         self.use_ticks(abi::USE_HOLD)
@@ -3093,9 +3132,19 @@ pub struct Looks {
     texture: String,
     worn_model: String,
     worn_texture: String,
+    hidden_bones: String,
 }
 
 impl Looks {
+    /// Omit a bone and its children on this stack, including the icon and dropped model.
+    pub fn hide_bone(&mut self, name: &str) -> &mut Self {
+        if !self.hidden_bones.is_empty() {
+            self.hidden_bones.push('\0');
+        }
+        self.hidden_bones.push_str(name);
+        self
+    }
+
     /// A model attached to a bone while this stack is in equipment.
     pub fn worn_model(&mut self, model: &str, bone: &str) -> &mut Self {
         self.worn_model = format!("{}@{bone}", crate::asset("", model));
@@ -3883,6 +3932,10 @@ impl ItemUse {
     /// Who uses it: a player, or a mob (`World::use_item`).
     pub fn entity(&self) -> u64 {
         self.args.entity
+    }
+    /// The sneak action is held, including when descending in flight without crouching.
+    pub fn sneaking(&self) -> bool {
+        self.world().key(self.entity(), &crate::keys::SNEAK).held != 0
     }
     pub fn target_block(&self) -> Option<(BlockPos, u32)> {
         (self.args.has_target != 0).then_some((self.args.pos, self.args.face))

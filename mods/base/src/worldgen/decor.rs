@@ -23,7 +23,6 @@ struct Layer {
     crust: u32,
     slope: [i32; 2],
     marble: i32,
-    exposed: bool,
 }
 
 fn field(seed: u64, salt: u64, x: i32, z: i32, scale: i32) -> i32 {
@@ -59,14 +58,12 @@ fn cut_at(seed: u64, x: i32, z: i32, biome: u32, edge: i32) -> i32 {
 }
 
 fn layer(seed: u64, x: i32, z: i32, surface: i32, biome: u32) -> Layer {
-    let ocean = biome == OCEAN.id() && surface < SEA;
     let erosion = edge(seed, x, z);
     Layer {
         cut: cut_at(seed, x, z, biome, erosion),
         crust: crust(seed, x, z, biome, surface, erosion),
         slope: [0; 2],
         marble: (MARBLE_BAND + (field(seed, fixed::salt::STRATA_MARBLE, x, z, 320) - 800).clamp(-800, 900) * 8 / 900).clamp(4, MAX_MARBLE),
-        exposed: ocean && field(seed, fixed::salt::SEABED, x, z, 700) > 400,
     }
 }
 
@@ -204,7 +201,9 @@ pub fn place_strata(g: &mut Gen) {
             let layer = &layers[i];
             let top = col.height - oy;
             let host = (top < 19
-                && (layer.exposed || layer.cut >= COVER - 8 && steep(col.height, heights(x + 3, z + 3), heights(x - 3, z - 3))))
+                && col.height >= SEA
+                && layer.cut >= COVER - 8
+                && steep(col.height, heights(x + 3, z + 3), heights(x - 3, z - 3)))
             .then(|| {
                 let y = under_soil(col.height, |y| g.read([wx, y, wz]));
                 stone_of(layer, y, col.height, layer.crust)

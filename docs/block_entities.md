@@ -359,6 +359,10 @@ There are no units, conversion or losses. Testmod uses 40 per tick and capacitie
 
 Cables that connect to their neighbors are covered in [Connect to neighbors](blocks.md#connect-to-neighbors).
 
+### Directed transfer
+
+Use `resource::register_directed(r, channel, conduit, storage, unit_key, producers)` to move a resource from machines tagged with `producers` to other endpoints. Producers retain the excess once consumers are full. Ordinary `resource::register` keeps the shared distribution rule.
+
 ### A machine that is also a conductor
 
 Two machines side by side form no network on their own: a conductor has to touch them. A block can be both, with the `conductor` tag and a block with `ENERGY`. This is *testmod*'s electric furnace:

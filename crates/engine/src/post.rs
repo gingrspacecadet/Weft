@@ -90,7 +90,7 @@ impl Post {
             if let Some((old, ..)) = self.targets.take() {
                 old.into_iter().for_each(|t| gpu.destroy_texture(t));
             }
-            let desc = TextureDesc { width: w.max(1), height: h.max(1), mips: 1, format: Format::Surface, render_target: true };
+            let desc = TextureDesc { samples: 1, width: w.max(1), height: h.max(1), mips: 1, format: Format::Surface, render_target: true };
             let t = [gpu.create_texture(&desc, "post a"), gpu.create_texture(&desc, "post b")];
             self.targets = Some((t, t.map(|t| gpu.texture_index(t)), (w, h)));
         }
@@ -126,7 +126,7 @@ impl Post {
         gpu.mapped(buf)[..passes.len() * size_of::<Pass>()].copy_from_slice(bytemuck::cast_slice(&passes));
         for i in 0..n {
             let target = if i + 1 == n { Target::Surface } else { Target::Texture(tex[(i + 1) % 2]) };
-            list.push(Cmd::BeginPass { color: Some((target, Some([0.0; 4]))), depth: None });
+            list.push(Cmd::BeginPass { resolve: None, color: Some((target, Some([0.0; 4]))), depth: None });
             list.pipeline(pipe);
             list.bind(crate::gpu_layout::bind::post::PASSES, buf);
             list.push(Cmd::Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: i as u32 });

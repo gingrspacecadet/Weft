@@ -61,6 +61,20 @@ r.ore(&TIN_ORE).y(-64, 90).per_cube(5).vein_size(8).replaces("#stone_ore_replace
 
 An ore is named like its block, so `r.edit(base_api::blocks::IRON_ORE.ore()).per_cube(10)` changes base's iron: what you set replaces its own (`replaces` too: a block in `#stone_ore_replaceables` is in every ore's way), and `r.remove(base_api::blocks::IRON_ORE.ore())` takes it out of the world.
 
+### Ore families across mods
+
+`base_api::ores::Ore` registers the limestone fallback and variants for the other base rocks. Pass names in your own namespace or qualify them when borrowing a drop or an overlay.
+
+```rust
+let tin = base_api::ores::Ore {
+    material: "tin", drop: "raw_tin", count: 1, tier: tool_tier::STONE, overlay: "tin_ore",
+};
+tin.register(r, &TIN_ORE);
+base_api::ores::vein(r, &TIN_ORE, "tin").y(-64, 48).per_cube(4).vein_size(7);
+```
+
+Tag a new host with `stone_ore_replaceables` and `rock/slate`. Register a matching block with `tin.variant(r, &SLATE_TIN_ORE, "slate", "slate")` or tag it `ores/tin/slate`. For base iron the tag is `ores/iron/slate`. Each tag must identify a single replacement. Hosts without a variant use the fallback. The SDK pairs these tags through `.replaces_by_tag("rock", "ores/tin")` after all mods register.
+
 ## Structures
 A structure is a template, a fixed shape of blocks, that stands on the ground now and then. You draw a template in layers from the bottom up: each layer is a list of rows along z, and each character in a row is one block along x. A key says which block a character means, a space leaves whatever is already there, and `air` clears it. `fill(block, from, to)` adds a box instead. Its blocks are checked when the game loads, so a typo is an error then, and the same template serves a structure, a piece of a plan, a moving body (`.body(&TEMPLATE)` on an entity) and code (`w.place_template`).
 

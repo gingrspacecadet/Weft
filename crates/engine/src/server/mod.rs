@@ -438,6 +438,9 @@ impl Server {
             .map(|i| DimSet::new(i, cfg.seed, next_id.clone(), identities.clone()))
             .collect();
         if let Some(s) = &storage {
+            let spawn = &mut dims[c.spawn_dim as usize];
+            spawn.world_spawn = s.meta.world_spawn;
+            spawn.spawn_radius = s.meta.spawn_radius;
             for (name, t) in &s.meta.times {
                 if let Some(i) = c.game.catalog.find(ek::DIMENSION, name) {
                     dims[i as usize].set_time(*t);
@@ -1152,6 +1155,9 @@ impl Server {
             })
             .collect();
         s.meta.configs = crate::config::world_values();
+        let spawn = &self.dims[c.spawn_dim as usize];
+        s.meta.world_spawn = spawn.world_spawn;
+        s.meta.spawn_radius = spawn.spawn_radius;
         s.meta.forced = self.forced_specs(c);
         s.meta.next_entity = self.next_id.load(Ordering::Relaxed);
         for p in &mut self.players {

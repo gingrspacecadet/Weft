@@ -1289,6 +1289,7 @@ pub mod comp {
         pub const ON_SIDES: &str = "on_sides";
         pub const PROPS: &str = "block.props";
         pub const ON_USE: &str = "block.on_use";
+        pub const PREVIEW_PLACEMENT: &str = "block.preview_placement";
         pub const ON_NEIGHBOR: &str = "block.on_neighbor";
         pub const ON_SCHEDULED: &str = "block.on_scheduled";
         pub const ON_CARRIED: &str = "block.on_carried";
@@ -1300,6 +1301,7 @@ pub mod comp {
         pub const MERGE: &str = "block.merge";
         pub const ON_SIGNAL: &str = "block.on_signal";
         pub const SIGNAL_GATE: &str = "block.signal_gate";
+        pub const MANUAL_SIGNAL: &str = "block.manual_signal";
         pub const SIGNAL_READ: &str = "block.signal_read";
         pub const OPENS: &str = "block.opens";
         pub const SNEAK_USE: &str = "block.sneak_use";
@@ -1326,6 +1328,8 @@ pub mod comp {
         pub const TURN: &str = "block.turn";
         pub const BOXES: &str = "block.boxes";
         pub const HITBOX: &str = "block.hitbox";
+        pub const COLLISION_BOX: &str = "block.collision_box";
+        pub const CAMERA_THROUGH: &str = "block.camera_through";
         pub const CYLINDER: &str = "block.cylinder";
         pub const OUTLINE: &str = "block.outline";
         pub const TARGET_OUTLINE: &str = "block.target_outline";
@@ -1591,6 +1595,7 @@ pub mod comp {
     /// name of its own, and looks generic without a texture of its own.
     pub const SPAWN_EGG: &str = "spawn_egg";
     /// On an item: in creative it doesn't break blocks (a sword). Client and server both read it.
+    pub const USE_FIRST: &str = "item.use_first";
     pub const NO_CREATIVE_BREAK: &str = "no_creative_break";
     /// Tag of items in no creative tab nor its search (one a mod hands out, a variant), though
     /// obtainable like any.
@@ -1756,6 +1761,7 @@ pub mod block_flags {
     /// On a moving body it shoves, but can't be stood on and be taken along by: a piston's head
     /// sliding out from under whoever stands on the piston.
     pub const NOT_STOOD_ON: u32 = 2048;
+    pub const CAMERA_THROUGH: u32 = 4096;
 }
 
 #[repr(u8)]
@@ -2585,6 +2591,15 @@ pub struct BlockEventArgs {
     /// `on_neighbor`: the neighbor that changed. `on_carried`: where the block is on the body.
     pub other: BlockPos,
     pub entity: u64,
+}
+
+#[repr(C)]
+pub struct PreviewPlacement {
+    pub state: u32,
+    pub item: ItemStack,
+    pub face: u8,
+    pub sneaking: u8,
+    pub show: u8,
 }
 
 #[repr(C)]
@@ -4476,6 +4491,7 @@ pub struct Host {
     pub item_info: unsafe extern "C" fn(item: u32, out: *mut ItemInfo) -> u32,
 
     /// The block in the selected space. `u32::MAX` for what isn't loaded.
+    pub block_center: unsafe extern "C" fn(world: *mut WorldCtx, pos: *const BlockPos) -> Vec3,
     pub block_get: unsafe extern "C" fn(world: *mut WorldCtx, pos: *const BlockPos) -> u32,
     /// The id of the dimension this callback runs in.
     pub world_dimension: unsafe extern "C" fn(world: *mut WorldCtx) -> u32,
@@ -4681,6 +4697,7 @@ pub struct Host {
     pub reg_client_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     pub reg_after_init: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
     pub reg_tooltip: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
+    pub tooltip_has_translation: unsafe extern "C" fn(ctx: *mut TooltipCtx, key: Str) -> u32,
     pub tooltip_translate: unsafe extern "C" fn(tooltip: *mut TooltipCtx, key: Str, args: Slice<UiArg>) -> Str,
     pub tooltip_edit: unsafe extern "C" fn(tooltip: *mut TooltipCtx, first: u32, count: u32, key: Str, args: Slice<UiArg>) -> u32,
     pub reg_camera_frame: unsafe extern "C" fn(reg: *mut Registrar, cb: Callback),
@@ -4746,6 +4763,7 @@ pub struct Host {
     /// Texts the client knows, see `client_text`. Valid until the next call.
     pub client_text: unsafe extern "C" fn(client: *mut ClientCtx, which: u32, index: u32) -> Str,
     /// Resolves a message in the running client's language. Valid until the next text result.
+    pub client_has_translation: unsafe extern "C" fn(ctx: *mut ClientCtx, key: Str) -> u32,
     pub client_translate: unsafe extern "C" fn(client: *mut ClientCtx, key: Str, args: Slice<UiArg>) -> Str,
     pub client_sound_stream_open: unsafe extern "C" fn(client: *mut ClientCtx, category: u32, rate: u32, pos: *const Vec3) -> u64,
     pub client_sound_stream_push: unsafe extern "C" fn(client: *mut ClientCtx, id: u64, samples: Slice<f32>) -> u32,
@@ -4888,6 +4906,7 @@ pub struct Host {
     /// Server: particles for `who`.
     pub particle_burst: unsafe extern "C" fn(world: *mut WorldCtx, who: Who, burst: *const ParticleBurst),
     /// The strongest redstone power coming into a cell.
+    pub set_signal: unsafe extern "C" fn(world: *mut WorldCtx, pos: *const BlockPos, level: u8) -> u32,
     pub signal_at: unsafe extern "C" fn(world: *mut WorldCtx, pos: *const BlockPos) -> u32,
     /// Client: particles only this client shows.
     pub client_particle_burst: unsafe extern "C" fn(client: *mut ClientCtx, burst: *const ParticleBurst),
@@ -4948,6 +4967,14 @@ pub struct Host {
     /// filled by `palette` (empty: its defaults); or feature `name` as if it started at `pos`. Returns
     /// what undoes it for `unplace`, 0 if there is no such thing or part of it isn't loaded
     /// (nothing is placed then).
+    pub capture_structure: unsafe extern "C" fn(
+        world: *mut WorldCtx,
+        from: *const BlockPos,
+        to: *const BlockPos,
+        data: *mut c_void,
+        write: unsafe extern "C" fn(*mut c_void, Str),
+    ),
+    pub place_structure: unsafe extern "C" fn(world: *mut WorldCtx, json: Str, pos: *const BlockPos, transform: u32) -> u64,
     pub place: unsafe extern "C" fn(world: *mut WorldCtx, name: Str, pos: *const BlockPos, transform: u32, palette: Str) -> u64,
     /// Puts back what `place` replaced (the last 16 placings of a dimension are kept). 0 if it
     /// is gone.
@@ -5112,6 +5139,7 @@ pub mod hand {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenMenu {
+    pub sortable_container: u32,
     /// The menu kind's id.
     pub kind: u32,
     /// Which window of the client's this is (the server counts them).
@@ -5973,6 +6001,7 @@ pub struct ItemModelArgs {
     pub texture: Str,
     pub worn_model: Str,
     pub worn_texture: Str,
+    pub hidden_bones: Str,
 }
 
 /// One entity on the client, for `comp::entity::FRAMES`.
@@ -6233,6 +6262,7 @@ pub mod client_op {
     /// `num` below 0: what the menu is opened on (a chest), else the player's main inventory.
     /// Only storage is sorted, never inputs, outputs or slots for some items only.
     pub const MENU_SORT: u32 = 17;
+    pub const MENU_TRANSFER: u32 = 18;
 }
 
 /// `Host::client_text` sources.

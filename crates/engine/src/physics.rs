@@ -1209,7 +1209,10 @@ pub fn sweep(c: &Content, block: &impl Cells, from: DVec3, to: DVec3, half: f64)
     let h = DVec3::splat(half);
     let area = Aabb { min: from.min(to) - h, max: from.max(to) + h };
     let mut t = 1.0f64;
-    each_shape(c, block, area, |solid, _| {
+    each_shape(c, block, area, |solid, state| {
+        if c.states[state as usize].flags & bf::CAMERA_THROUGH != 0 {
+            return false;
+        }
         let Solid::Box(b) = solid else {
             let moving = Solid::Box(Aabb { min: from - h, max: from + h });
             if let Some(hit) = convex_contact(moving, Transform::default(), solid, d).filter(|h| h.depth <= 1e-7) {

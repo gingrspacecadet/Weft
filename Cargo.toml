@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "backends/*", "mods/*", "mods/base/api"]
 
 [workspace.package]
-version = "26.12.1"
+version = "26.12.2"
 edition = "2024"
 license = "MPL-2.0"
 rust-version = "1.95"

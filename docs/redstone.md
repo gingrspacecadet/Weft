@@ -173,6 +173,10 @@ A block with `facing` turns the same way, its front to it; `s.orientation(Orient
 
 `base` is written with exactly this: see `mods/base/src/redstone.rs`.
 
+### Manual output
+
+Register a source with `.signal_manual()`. Call `w.set_signal(pos, level)` on the loaded block with a level from 0 to 15. The level is live network state. If it depends on saved machine data, reapply it when the machine loads.
+
 ## Reading it from code
 
 `w.signal(pos)` is the strongest power coming into a cell, 0 to 15.

@@ -94,7 +94,14 @@ impl Weather {
                 }
                 img.map(|img| {
                     let texture = gpu.create_texture(
-                        &TextureDesc { width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+                        &TextureDesc {
+                            samples: 1,
+                            width: img.width,
+                            height: img.height,
+                            mips: 1,
+                            format: Format::Rgba8Srgb,
+                            render_target: false,
+                        },
                         name,
                     );
                     gpu.write_texture(texture, 0, &img.rgba);

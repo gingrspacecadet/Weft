@@ -85,6 +85,10 @@ impl Dim {
         let player = self.entities.get(rider).is_some_and(|e| e.player);
         if let Some(e) = self.entities.get_mut(rider) {
             (e.vehicle, e.nav, e.fall, e.vel) = (Some((mount, seat)), None, 0.0, DVec3::ZERO);
+            if player {
+                e.pose = crate::world::Pose::STAND;
+                e.sprinting = false;
+            }
         }
         if steers && player {
             if let Some(m) = self.entities.get_mut(mount) {
@@ -208,20 +212,24 @@ impl Dim {
         let r = self.entities.get(rider)?;
         let d = r.dims(c);
         let block = super::space::CubeCells(&self.space.cubes);
-        let fits = |p: DVec3| {
-            !crate::physics::collides(c, &block, crate::physics::Aabb::around(p, d.half_width, d.height))
-                && crate::physics::collides(c, &block, crate::physics::Aabb::around(p - DVec3::Y * 0.5, d.half_width, 0.4))
-        };
         let out = half + d.half_width + 0.1;
         let mut best: Option<(f64, DVec3)> = None;
         for ring in 0..=(reach.ceil() as i32) {
             let r = out + ring as f64;
             for k in 0..16 {
                 let a = k as f64 * std::f64::consts::TAU / 16.0;
-                for dy in [0.0, 1.0, -1.0, 2.0] {
-                    let p = DVec3::new(center.x + a.cos() * r, center.y.floor() + dy, center.z + a.sin() * r);
+                for dy in [1.0, 0.0, 2.0, -1.0] {
+                    let from = DVec3::new(center.x + a.cos() * r, center.y.floor() + dy, center.z + a.sin() * r);
+                    // Find the actual surface, including slabs and off-grid parts.
+                    let down = crate::physics::move_box(c, &block, from, d.half_width, d.height, -DVec3::Y, 0.0);
+                    if !down.on_ground {
+                        continue;
+                    }
+                    let p = down.pos;
                     let dist = (p - center).length_squared();
-                    if best.is_none_or(|b| dist < b.0) && fits(p) {
+                    if best.is_none_or(|b| dist < b.0)
+                        && !crate::physics::collides(c, &block, crate::physics::Aabb::around(p, d.half_width, d.height))
+                    {
                         best = Some((dist, p));
                     }
                 }

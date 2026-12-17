@@ -64,8 +64,15 @@ pub(crate) fn same_conditions(c: &Client) {
     // Tests look at what the hands hold, in the view.
     static FIRST_PERSON_MODEL: Config<bool> = Config::named("core:first_person_model");
     static AUTO_JUMP: Config<bool> = Config::named("core:auto_jump");
+    static MSAA: Config<u32> = Config::named("core:msaa");
     let scripted = PLAN.get().is_some_and(|p| p.1.is_some());
     if !scripted {
+        MSAA.set(match launch_option("msaa").as_deref() {
+            Some("2x") => 1,
+            Some("4x") => 2,
+            Some("8x") => 3,
+            _ => 0,
+        });
         if FIRST_PERSON_MODEL.get() {
             FIRST_PERSON_MODEL.set(false);
         }

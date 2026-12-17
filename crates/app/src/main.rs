@@ -216,19 +216,6 @@ fn main() {
     weft_engine::log::init(Some(&opts.run_dir.join("logs").join("latest.log")), verbose, &log_spec);
     weft_engine::diag::install_crash_handler(&opts.run_dir);
     log::info!("game folder {}, cache {}", opts.run_dir.display(), opts.cache_dir.display());
-    // Release builds load the game's own mods the way players get them: each packed into one
-    // file in `run/mods` (again only when it changed).
-    if !cfg!(debug_assertions) && root.join("mods").is_dir() {
-        for dir in subdirs(&root.join("mods")) {
-            match weft_engine::modloader::pack_if_stale(&dir, &player_mods) {
-                Ok((path, true)) => log::info!("packed {}", path.display()),
-                Ok(_) => {}
-                Err(e) => log::warn!("cannot pack {}: {e}", dir.display()),
-            }
-        }
-        let sources = root.join("mods");
-        opts.mod_dirs.retain(|d| *d != sources);
-    }
     // What came with a shipped game stays with it, and a player's copy of a mod comes first.
     let shipped = root.join("run").join("mods");
     let separate = shipped != player_mods;

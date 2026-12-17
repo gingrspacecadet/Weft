@@ -55,47 +55,11 @@ fn log(r: &mut Registry, handle: &'static Block, wood: &str, wood_block: LogType
             b.tag(&format!("logs/{wood}"))
                 .tag("logs")
                 .axis()
+                .prop("placed", ["false", "true"])
+                .placement(|_, props| props.set("placed", "true"))
                 .texture(&side)
                 .ends(&top)
                 .tab(&crate::tabs::NATURAL);
-        }
-    }
-}
-fn ore(r: &mut Registry, block: &'static Block, drop: &str, material: &str, tier: u32) {
-    r.block(block)
-        .sound_group("stone")
-        .texture("limestone")
-        .layer(&format!("{}_ore", material))
-        .hardness(3.0)
-        .mined_by("pickaxe", tier)
-        .drops(drop, 1)
-        .tag("ores")
-        .tag(&format!("ores/{}", material))
-        .tab(&crate::tabs::NATURAL);
-    ore_rocks(r, drop, 1, material, tier);
-}
-fn ore_rocks(r: &mut Registry, drop: &str, count: u32, material: &str, tier: u32) {
-    for rock in ["granite", "marble", "basalt", "sandstone"] {
-        let block = Block::generated(format!("{}_{}_ore", rock, material));
-        let b = r
-            .block(block)
-            .sound_group("stone")
-            .hardness(3.0)
-            .mined_by("pickaxe", tier)
-            .drops(drop, count)
-            .tag("ores")
-            .tag(&format!("ores/{}", material));
-        let overlay = format!("{}_ore", material);
-        if rock == "sandstone" {
-            b.texture("sandstone_side")
-                .layer(&overlay)
-                .top("sandstone_top")
-                .layer(&overlay)
-                .bottom("sandstone_bottom")
-                .layer(&overlay)
-                .tab(&crate::tabs::NATURAL);
-        } else {
-            b.texture(rock).layer(&overlay).tab(&crate::tabs::NATURAL);
         }
     }
 }
@@ -732,23 +696,20 @@ fn seat<'a>(r: &'a mut Registry, block: &'static Block, color_name: &str, tint: 
         .tag("seat")
         .tag(&format!("seat/{}", color_name))
         .tag(NON_FULL_BLOCK.name())
-        .sneak_use(abi::sneak_use::ALWAYS)
         .on_use(|u| {
             let w = u.world();
-            let p = u.pos();
             let player = u.player();
-            let center = [p.x as f64 + 0.5, p.y as f64 + 0.5, p.z as f64 + 0.5];
+            let center = w.block_center(u.pos());
             let seat = w
-                .entities_near(center, 0.75, Some(&SEAT_ENTITY))
+                .entities_near(center, 0.01, Some(&SEAT_ENTITY))
                 .into_iter()
                 .find(|&id| w.riders(id).iter().all(Option::is_none))
                 .unwrap_or_else(|| w.spawn(&SEAT_ENTITY, center));
             w.mount(player, seat)
         })
         .on_break(|w, b| {
-            let p = b.pos;
-            let center = [p.x as f64 + 0.5, p.y as f64 + 0.5, p.z as f64 + 0.5];
-            for id in w.entities_near(center, 0.75, Some(&SEAT_ENTITY)) {
+            let center = w.block_center(b.pos);
+            for id in w.entities_near(center, 0.01, Some(&SEAT_ENTITY)) {
                 for rider in w.riders(id).into_iter().flatten() {
                     w.dismount(rider);
                 }
@@ -819,7 +780,7 @@ pub fn register(r: &mut Registry) {
         // Vanilla's pace: a minute or so under a block, many minutes to cover bare dirt.
         .spreads("#grass_spreads_to", 765.0, 9)
         .spread_kind("grass_grow")
-        .spread_when(Cond::new("light(9.., up)") & Cond::from(&GRASS_COVER))
+        .spread_when(Cond::new("light(9.., up) & !covered") & Cond::from(&GRASS_COVER))
         .smothered_into("dirt", 68.0)
         .tab(&crate::tabs::NATURAL);
     r.block(&SNOWY_GRASS)
@@ -999,12 +960,16 @@ pub fn register(r: &mut Registry) {
             }
         })
         .tab(&crate::tabs::BUILDING);
-    ore(r, &COAL_ORE, "coal", "coal", tool_tier::WOOD);
-    ore(r, &IRON_ORE, "raw_iron", "iron", tool_tier::STONE);
-    ore(r, &GOLD_ORE, "raw_gold", "gold", tool_tier::IRON);
-    ore(r, &COPPER_ORE, "raw_copper", "copper", tool_tier::STONE);
-    ore(r, &DIAMOND_ORE, "diamond", "diamond", tool_tier::IRON);
-    ore_rocks(r, "redstone", 4, "redstone", tool_tier::IRON);
+    for (block, drop, count, material, tier) in [
+        (&COAL_ORE, "coal", 1, "coal", tool_tier::WOOD),
+        (&IRON_ORE, "raw_iron", 1, "iron", tool_tier::STONE),
+        (&GOLD_ORE, "raw_gold", 1, "gold", tool_tier::IRON),
+        (&COPPER_ORE, "raw_copper", 1, "copper", tool_tier::STONE),
+        (&DIAMOND_ORE, "diamond", 1, "diamond", tool_tier::IRON),
+        (&REDSTONE_ORE, "redstone", 4, "redstone", tool_tier::IRON),
+    ] {
+        base_api::ores::Ore { material, drop, count, tier, overlay: &format!("{material}_ore") }.register(r, block);
+    }
     log(r, &OAK_LOG, "oak", LogType::Regular);
     log(r, &STRIPPED_OAK_LOG, "oak", LogType::Stripped);
     log(r, &OAK_WOOD, "oak", LogType::Wood);
@@ -1284,7 +1249,12 @@ pub fn register(r: &mut Registry) {
     r.block(&WHEAT)
         .sound_group("grass")
         .prop("age", 0..=7)
-        .states(|p, s| s.texture(&format!("wheat_stage_{}", p.get("age"))))
+        .states(|p, s| {
+            let age = p.int("age") as usize;
+            let height = [3.0, 6.0, 7.0, 10.0, 11.0, 13.0, 14.0, 15.0][age];
+            s.texture(&format!("wheat_stage_{age}"))
+                .hitbox([2.0, 0.0, 2.0], [14.0, height, 14.0])
+        })
         .plant()
         .needs_below("#crop_soil")
         .no_item()

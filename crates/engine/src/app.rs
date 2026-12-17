@@ -249,7 +249,7 @@ pub(crate) struct Running {
     /// Which of the game's renderers `gpu` is.
     renderer: &'static str,
     window: Arc<Window>,
-    depth: (TextureId, u32, u32),
+    scene: SceneTargets,
     list: CommandList,
     /// The button clicked last and when, for double clicks.
     last_button: Option<(String, Instant)>,
@@ -385,12 +385,20 @@ fn run_on(event_loop: EventLoop<()>, renderers: Renderers, opts: Options) -> Res
 /// The engine's own assets: those a distribution ships, else (a build run from the source tree, or
 /// `--dev`) the source tree's.
 pub(crate) fn engine_assets(dev: bool) -> PathBuf {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-    let shipped = crate::paths::shipped().map(|d| d.join("assets").join("core"));
-    match shipped {
-        Some(s) if !dev && s.is_dir() => s,
-        _ => source,
+    let bin = crate::paths::shipped().unwrap_or_default();
+    let shipped = bin.join("assets/core");
+    if !dev && shipped.is_dir() {
+        return shipped;
     }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    for root in bin.ancestors().chain([cwd.as_path()]) {
+        let assets = root.join("crates/engine/assets");
+        if assets.is_dir() {
+            return assets;
+        }
+    }
+    let shared = bin.join("../share/weft/assets/core");
+    if shared.is_dir() { shared } else { shipped }
 }
 
 /// The settings `Running::apply_settings` last put into effect.
@@ -526,14 +534,14 @@ impl App {
         crate::settings::apply_binds(&mut input);
         settings.read_only = self.opts.automated;
         crate::shaders::pin_time(self.opts.automated && !recording());
-        let depth = make_depth(&mut *gpu, size.width, size.height);
+        let scene = SceneTargets::new(&mut *gpu, [size.width.max(1), size.height.max(1)], 1, 1);
         let gpu_name = format!("{} ({})", gpu.device_name(), gpu.name());
         let mut r = Running {
             gpu,
             cache_dir: self.opts.cache_dir.clone(),
             renderer,
             window,
-            depth,
+            scene,
             list: CommandList::default(),
             last_button: None,
             world_list: CommandList::default(),
@@ -645,10 +653,38 @@ fn world_frame(r: &Running, info: &weft_render::FrameInfo) -> weft_render::Frame
     weft_render::FrameInfo { width: size(info.width), height: size(info.height), ..*info }
 }
 
-fn make_depth(gpu: &mut dyn Backend, w: u32, h: u32) -> (TextureId, u32, u32) {
-    let t = gpu
-        .create_texture(&TextureDesc { width: w.max(1), height: h.max(1), mips: 1, format: Format::Depth32, render_target: true }, "depth");
-    (t, w, h)
+struct SceneTargets {
+    depth: TextureId,
+    color: Option<TextureId>,
+    size: [u32; 2],
+    requested: u32,
+    samples: u32,
+}
+
+impl SceneTargets {
+    fn new(gpu: &mut dyn Backend, size: [u32; 2], requested: u32, samples: u32) -> Self {
+        let [width, height] = size;
+        let desc = |format| TextureDesc { samples, width, height, mips: 1, format, render_target: true };
+        let depth = gpu.create_texture(&desc(Format::Depth32), "world depth");
+        let color = (samples > 1).then(|| gpu.create_texture(&desc(Format::Surface), "MSAA world color"));
+        Self { depth, color, size, requested, samples }
+    }
+
+    fn update(&mut self, gpu: &mut dyn Backend, size: [u32; 2], requested: u32) {
+        let samples = if self.requested == requested { self.samples } else { gpu.msaa_samples(requested) };
+        self.requested = requested;
+        if self.size == size && self.samples == samples {
+            return;
+        }
+        if self.samples != samples {
+            log::info!("world MSAA: {samples} sample(s), requested {requested}");
+        }
+        gpu.destroy_texture(self.depth);
+        if let Some(color) = self.color {
+            gpu.destroy_texture(color);
+        }
+        *self = Self::new(gpu, size, requested, samples);
+    }
 }
 
 impl Running {
@@ -1571,10 +1607,12 @@ impl Running {
             .focused
             .is_some_and(|f| matches!(ui.nodes[f].kind, Kind::Input { .. }));
         for (action, uses) in [("core:recipes", false), ("core:uses", true)] {
-            let right_click = uses && matches!(screen.name(), "core:recipes" | "core:tag") && self.input.pressed_button(1);
-            if !typing && (self.input.pressed(action) || right_click) {
+            let right_click = uses && matches!(screen.name(), "core:recipes" | "core:tag" | "core:items") && self.input.pressed_button(1);
+            if right_click || (!typing && self.input.pressed(action)) {
                 if let Some(item) = crate::game_screens::hovered_item(ui, self.game.as_ref().map(|g| &g.client)) {
                     requests.push(Request::Open(Box::new(crate::game_screens::RecipeView::item(item, uses))));
+                } else if !uses && screen.name() == "core:menu" {
+                    requests.push(Request::Open(Box::<crate::game_screens::ItemList>::default()));
                 }
             }
         }
@@ -2172,10 +2210,9 @@ fn frame(r: &mut Running, opts: &Options, now: Instant) -> bool {
     let t2 = Instant::now();
     r.prof[2] = t2.duration_since(t).as_secs_f32() * 1000.0;
     let world = world_frame(r, &info);
-    if (r.depth.1, r.depth.2) != (world.width, world.height) {
-        r.gpu.destroy_texture(r.depth.0);
-        r.depth = make_depth(&mut *r.gpu, world.width, world.height);
-    }
+    let samples = if r.game.is_some() { crate::settings::msaa_samples() } else { 1 };
+    r.scene
+        .update(&mut *r.gpu, [world.width, world.height], samples);
     // Block items in slots take the colors of the biome the player is in.
     let biome = r.game.as_ref().and_then(|g| {
         g.client
@@ -2408,9 +2445,11 @@ fn update_game(r: &mut Running, dt: f64, frame_start: Instant) {
     let paused = r.screens.iter().any(|(s, _)| s.pauses());
     let world_input = r.screens.is_empty();
     if let Some(g) = &mut r.game {
+        let paused = paused && g.server.as_ref().is_some_and(|s| !s.is_hosting());
         if let Some(s) = &g.server {
-            s.set_paused(paused && !s.is_hosting());
+            s.set_paused(paused);
         }
+        let dt = if paused { 0.0 } else { dt };
         g.client.fov = crate::settings::fov();
         g.client.fov_effects = crate::settings::fov_effects();
         g.client.camera_bob = crate::settings::camera_bob();
@@ -2964,7 +3003,9 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         .map_or(Vec::new(), |g| g.client.environment.post.clone());
     let world = world_frame(r, info);
     let post = r.game.is_some() && (r.post.on() || (world.width, world.height) != (info.width, info.height));
-    let world_target = if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface };
+    let output = if post { Target::Texture(r.post.scene_target(&mut *r.gpu, world.width, world.height)) } else { Target::Surface };
+    let world_target = r.scene.color.map_or(output, Target::Texture);
+    let resolve = r.scene.color.map(|_| output);
     if let Some(g) = &mut r.game {
         g.client
             .gpu_terrain
@@ -2986,8 +3027,12 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
     } else {
         false
     };
-    r.list
-        .push(Cmd::BeginPass { color: Some((world_target, Some(clear))), depth: Some((r.depth.0, Some(0.0))) });
+    let has_after = !after.cmds.is_empty();
+    r.list.push(Cmd::BeginPass {
+        color: Some((world_target, Some(clear))),
+        depth: Some((r.scene.depth, Some(0.0))),
+        resolve: if has_after { None } else { resolve },
+    });
     r.list.append(&mut world_list);
     r.list.push(Cmd::EndPass);
     // Between passes: a tiled GPU (phones) draws a pass all at once, so a mark inside one tells
@@ -2998,12 +3043,12 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
         g.client
             .render
             .occlusion
-            .take_depth(&mut *r.gpu, &mut r.list, r.depth.0, [r.depth.1, r.depth.2], atmosphere);
+            .take_depth(&mut *r.gpu, &mut r.list, r.scene.depth, r.scene.size, atmosphere);
         g.client.sample_atmosphere(&mut r.list);
     }
-    if !after.cmds.is_empty() {
+    if has_after {
         r.list
-            .push(Cmd::BeginPass { color: Some((world_target, None)), depth: Some((r.depth.0, None)) });
+            .push(Cmd::BeginPass { color: Some((world_target, None)), depth: Some((r.scene.depth, None)), resolve });
         r.list.append(&mut after);
         r.list.push(Cmd::EndPass);
     }
@@ -3013,7 +3058,7 @@ fn record_passes(r: &mut Running, info: &weft_render::FrameInfo, scale: f32) {
     } else {
         // The UI pipeline has no depth, so it cannot draw in a pass that has one.
         r.list
-            .push(Cmd::BeginPass { color: Some((Target::Surface, None)), depth: None });
+            .push(Cmd::BeginPass { resolve: None, color: Some((Target::Surface, None)), depth: None });
     }
     r.ui.draw(&mut *r.gpu, &mut r.list, info, scale);
     r.list.push(Cmd::Mark);

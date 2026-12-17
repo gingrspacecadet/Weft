@@ -46,7 +46,13 @@ impl Part {
         if self.offset == IVec3::ZERO {
             Cow::Borrowed(&s.cells)
         } else {
-            Cow::Owned(covered_cells(&s.selection, s.cylinder, s.target_outline(), self.offset))
+            Cow::Owned(covered_cells(
+                &s.selection,
+                s.cylinder,
+                s.target_outline(),
+                if s.collision == s.selection { &[] } else { &s.collision },
+                self.offset,
+            ))
         }
     }
 
@@ -84,10 +90,19 @@ fn shapes(boxes: &[[f32; 6]], cylinder: Option<Cylinder>, shift: DVec3) -> impl 
 
 /// Index the union of the individual boxes. A face on an integer plane belongs to the
 /// cell on its inside. Empty gaps between separate boxes have no entries.
-pub fn covered_cells(boxes: &[[f32; 6]], cylinder: Option<Cylinder>, target: &[[f32; 6]], offset: IVec3) -> Vec<IVec3> {
+pub fn covered_cells(
+    boxes: &[[f32; 6]],
+    cylinder: Option<Cylinder>,
+    target: &[[f32; 6]],
+    physical: &[[f32; 6]],
+    offset: IVec3,
+) -> Vec<IVec3> {
     let mut cells = Vec::new();
     let shift = offset.as_dvec3() / f64::from(UNIT);
-    for shape in shapes(boxes, cylinder, shift).chain(shapes(target, None, shift)) {
+    for shape in shapes(boxes, cylinder, shift)
+        .chain(shapes(target, None, shift))
+        .chain(shapes(physical, None, shift))
+    {
         let b = shape.bounds();
         let lo = b.min.floor().as_ivec3();
         let hi = b.max.ceil().as_ivec3();

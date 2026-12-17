@@ -2059,7 +2059,7 @@ impl Lod {
         let layers = (high.saturating_sub(low).saturating_add(1).max(0) as usize).div_ceil(32);
         let header = 2 * words;
         let info = [low as u32, layers as u32];
-        let changed = world.take_changed_columns();
+        let mut changed = world.take_changed_columns();
         let world = &*world;
         let set = |mask: &mut Vec<u32>, col: IVec2| {
             let i = slot(col);
@@ -2074,24 +2074,25 @@ impl Lod {
                 changed |= old != mask[word];
             }
             let offset = header + info.len() + i * layers;
-            for (word, stored) in mask[offset..offset + layers].iter_mut().enumerate() {
+            let stored = &mut mask[offset..offset + layers];
+            let mut ys = world.shown_layers(col).peekable();
+            for (word, dst) in stored.iter_mut().enumerate() {
                 let mut shown = 0u32;
                 if ground || surface {
                     let first = low + word as i32 * 32;
-                    for y in first..=high.min(first + 31) {
-                        if world.cube_shown(IVec3::new(col.x, y, col.y)) {
-                            shown |= 1 << (y - first);
-                        }
+                    while let Some(y) = ys.next_if(|&y| y - first < 32) {
+                        shown |= 1 << (y - first);
                     }
                 }
-                changed |= *stored != shown;
-                *stored = shown;
+                changed |= *dst != shown;
+                *dst = shown;
             }
             changed
         };
         let inside = |col: IVec2, at: IVec2| (col - at).abs().max_element() <= half;
         if half != self.half || self.mask.get(header..header + info.len()) != Some(&info) {
             self.half = half;
+            changed.clear();
             self.mask = vec![0; header + info.len() + (w * w) as usize * layers];
             self.mask[header..header + info.len()].copy_from_slice(&info);
             self.center = center;

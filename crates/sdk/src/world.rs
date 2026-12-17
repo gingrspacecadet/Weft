@@ -24,6 +24,11 @@ impl World {
         unsafe { (host().inventory_move)(self.raw(), abi::Slice::new(moves)) != 0 }
     }
 
+    /// Center of the active part in block callbacks, including its gridless offset.
+    pub fn block_center(&self, pos: impl Into<BlockPos>) -> Vec3 {
+        unsafe { (host().block_center)(self.raw(), &pos.into()) }
+    }
+
     pub fn block(&self, pos: impl Into<BlockPos>) -> u32 {
         self.block_loaded(pos.into()).unwrap_or(0)
     }
@@ -207,6 +212,12 @@ impl World {
     pub fn signal(&self, pos: impl Into<BlockPos>) -> u8 {
         let pos = pos.into();
         unsafe { (host().signal_at)(self.raw(), &pos) as u8 }
+    }
+
+    /// Set a loaded manual source to 0..15. Reapply when loading the machine
+    /// if its output depends on saved data.
+    pub fn set_signal(&self, pos: impl Into<BlockPos>, level: u8) -> bool {
+        unsafe { (host().set_signal)(self.raw(), &pos.into(), level) != 0 }
     }
 
     /// The value of property `name` of the block at `pos`: `w.prop(pos, "lit")`.

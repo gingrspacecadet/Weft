@@ -222,7 +222,7 @@ impl Brain {
             Rule::sensor("core:sight", move |ctx| {
                 let w = ctx.world();
                 let Some(st) = w.entity(ctx.id()).filter(|s| condition(w, s)) else { return };
-                if let Some((source, _)) = nearest_player(w, &st, range) {
+                if let Some((source, _)) = nearest_seen_player(w, &st, range) {
                     remember(w, ctx.id(), &ANGER, source, w.game_time().saturating_add(40));
                 }
             })
@@ -303,15 +303,23 @@ fn hurt_memory(
     .reads(&LAST_HURT)
 }
 
-fn visible(st: &EntityState, target: &EntityState, range: f64, visibility: f64) -> bool {
+fn in_range(st: &EntityState, target: &EntityState, range: f64, visibility: f64) -> bool {
     let d = st.pos - target.pos;
     target.health > 0.0 && visibility > 0.0 && d.y.abs() <= 8.0 * visibility && d.x * d.x + d.z * d.z <= (range * visibility).powi(2)
 }
 
 pub fn nearest_player(w: &World, st: &EntityState, range: f64) -> Option<(u64, EntityState)> {
+    nearest_matching_player(w, st, range, |_| true)
+}
+
+fn nearest_seen_player(w: &World, st: &EntityState, range: f64) -> Option<(u64, EntityState)> {
+    nearest_matching_player(w, st, range, |target| sense::clear_view(w, st.eye(), target.eye()))
+}
+
+fn nearest_matching_player(w: &World, st: &EntityState, range: f64, accepts: impl Fn(&EntityState) -> bool) -> Option<(u64, EntityState)> {
     w.players_iter()
         .filter_map(|id| w.entity(id).map(|target| (id, target)))
-        .filter(|(id, target)| visible(st, target, range, w.attribute(*id, &crate::attribute::VISIBILITY)))
+        .filter(|(id, target)| in_range(st, target, range, w.attribute(*id, &crate::attribute::VISIBILITY)) && accepts(target))
         .min_by(|a, b| {
             (st.pos - a.1.pos)
                 .length_squared()
@@ -325,7 +333,7 @@ pub fn target(w: &World, id: u64, st: &EntityState, range: f64) -> Option<(u64, 
     let target = w.entity(memory.source)?;
     let visibility =
         if w.players_iter().any(|p| p == memory.source) { w.attribute(memory.source, &crate::attribute::VISIBILITY) } else { 1.0 };
-    visible(st, &target, range, visibility).then_some((memory.source, target))
+    in_range(st, &target, range, visibility).then_some((memory.source, target))
 }
 
 /// Follow a remembered fact while it is live, checking no later than its expiry.
@@ -452,7 +460,7 @@ pub fn watch_player(range: f64) -> Rule {
             if w.navigating(ctx.id()) {
                 return None;
             }
-            let (id, seen) = nearest_player(w, &st, range)?;
+            let (id, seen) = nearest_seen_player(w, &st, range)?;
             Some(Offer::new(id, 1.0).toward(seen.eye(), 0.0))
         },
         |ctx, phase, offer| {

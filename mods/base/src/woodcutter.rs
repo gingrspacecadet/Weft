@@ -134,7 +134,7 @@ fn cut(m: &MenuCtx) {
     }
     input.set(0, stacks[0]);
     let w = m.world();
-    for extra in recipe.roll(&w) {
+    for extra in recipe.roll_extras(&w) {
         let left = w.inventory(m.player()).insert(extra);
         if !left.is_empty()
             && let Some(e) = w.entity(m.player())

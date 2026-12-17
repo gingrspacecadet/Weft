@@ -339,6 +339,7 @@ pub const MAX_LAYERS: usize = 8;
 /// plays on it is, and its layers.
 #[derive(Clone, Copy)]
 pub struct Posed {
+    pub hidden_bones: &'static str,
     pub id: u64,
     pub kind: u32,
     /// Far away it isn't posed every frame: `Direct` for the usual, `Fresh` posed and kept, `Kept`
@@ -626,6 +627,17 @@ fn subtree(parts: &[Part], i: usize) -> Vec<usize> {
         }
     }
     out
+}
+
+fn hide_bones(parts: &[Part], bones: &mut [Mat4], names: &str) {
+    if names.is_empty() {
+        return;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        if p.parent.is_some_and(|j| bones[j as usize] == Mat4::ZERO) || names.split('\0').any(|s| s == p.name) {
+            bones[i] = Mat4::ZERO;
+        }
+    }
 }
 
 /// The corners of a model's box at rest.
@@ -1315,16 +1327,16 @@ impl Models {
         }
     }
 
-    /// What `kind`, wearing `worn`, has on: (model, bone).
-    pub fn carried_by(&self, kind: u32, worn: &[ItemStack], mut each: impl FnMut(u32, usize)) {
+    /// What `kind`, wearing `worn`, has on: (model, bone, hidden bones).
+    pub fn carried_by(&self, kind: u32, worn: &[ItemStack], mut each: impl FnMut(u32, usize, &'static str)) {
         let Some(m) = self.kinds.get(kind as usize) else { return };
         for &(model, bone) in &m.carries {
-            each(model, bone);
+            each(model, bone, "");
         }
         for &stack in worn {
             let Some((file, bone)) = crate::stack::model(stack, true).and_then(|s| s.split_once('@')) else { continue };
             if let (Some(Some(model)), Some(b)) = (self.files.get(file), model::bone_named(&m.parts, bone)) {
-                each(*model, b);
+                each(*model, b, crate::stack::look(stack).hidden_bones);
             }
         }
     }
@@ -1527,14 +1539,20 @@ impl Models {
     }
 
     /// Where a model's bones would be with these clips, without keeping them.
-    pub fn pose_only(&mut self, kind: u32, root: Mat4, clips: &[PlayClip]) -> Vec<Mat4> {
-        if self.pose_scratch(kind, root, (0.0, 0.0), clips) { self.scratch.clone() } else { Vec::new() }
+    pub fn pose_only(&mut self, kind: u32, root: Mat4, clips: &[PlayClip], hidden: &str) -> Vec<Mat4> {
+        if self.pose_scratch(kind, root, (0.0, 0.0), clips) {
+            hide_bones(&self.kinds[kind as usize].parts, &mut self.scratch, hidden);
+            self.scratch.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Poses a model by clips alone, looking ahead; where its bones start.
-    pub fn pose_clips(&mut self, kind: u32, root: Mat4, clips: &[PlayClip]) -> u32 {
+    pub fn pose_clips(&mut self, kind: u32, root: Mat4, clips: &[PlayClip], hidden: &str) -> u32 {
         let first = self.rows.len() as u32;
         if self.pose_scratch(kind, root, (0.0, 0.0), clips) {
+            hide_bones(&self.kinds[kind as usize].parts, &mut self.scratch, hidden);
             self.rows.extend(self.scratch.iter().map(|b| rows(*b)));
         }
         first
@@ -1740,6 +1758,7 @@ impl Models {
                     list.extend(playing_of(m, &clips[e.clips.0 as usize..e.clips.1 as usize]));
                     let aim_root = own.filter(|o| o.0 == i).map(|o| o.1);
                     model::pose(&m.parts, e.root, &Motion { pitch: e.pitch, head_yaw: e.head_yaw, aim_root, clips: list }, scratch);
+                    hide_bones(&m.parts, scratch, e.hidden_bones);
                     for (o, b) in out.iter_mut().zip(scratch.iter()) {
                         *o = rows(*b);
                     }

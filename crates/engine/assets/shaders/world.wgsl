@@ -344,12 +344,12 @@ fn nearest_uv(size: f32, uv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>) -> vec2<f3
     return (r - 0.5 + off) * inv_s;
 }
 
-fn sample(in: VOut, nuv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>) -> vec4<f32> {
-    let a = textureSampleGrad(textures[in.layer], linear_mipped, nuv, du, dv);
+fn sample(in: VOut, tex_sampler: sampler, nuv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>) -> vec4<f32> {
+    let a = textureSampleGrad(textures[in.layer], tex_sampler, nuv, du, dv);
     if in.blend <= 0.0 {
         return a;
     }
-    let b = textureSampleGrad(textures[in.layer2], linear_mipped, nuv, du, dv);
+    let b = textureSampleGrad(textures[in.layer2], tex_sampler, nuv, du, dv);
     return mix(a, b, in.blend);
 }
 
@@ -358,7 +358,7 @@ fn fs_opaque(in: VOut) -> @location(0) vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
     let nuv = nearest_uv(in.size, in.uv, du, dv);
-    let albedo = sample(in, nuv, du, dv);
+    let albedo = sample(in, linear_mipped, nuv, du, dv);
     clip_dry_liquid(in);
     return vec4(shade(in, albedo).rgb, 1.0);
 }
@@ -393,7 +393,7 @@ fn translucent(in: VOut) -> vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
     let nuv = nearest_uv(in.size, in.uv, du, dv);
-    let albedo = sample(in, nuv, du, dv);
+    let albedo = sample(in, linear_mipped, nuv, du, dv);
     return shade(in, albedo);
 }
 
@@ -562,7 +562,8 @@ fn lod_vertex(vi: u32, ii: u32) -> LodOut {
     out.flags = (dir << LOD_DIR_SHIFT) | select(0u, LOD_BOX, partial) | select(0u, LOD_CUTOUT, partial && covered);
     let o = origin + g.cam_cube;
     let world = vec3<f32>(o.xyz * 16) + local + vec3(0.0, 0.125, 0.0);
-    out.uv = lod_uv(dir, world);
+    // The tile origin is in whole blocks. Omitting it preserves the repeat phase and UV precision.
+    out.uv = lod_uv(dir, local + vec3(0.0, 0.125, 0.0));
     // A wall lies on the line between two columns: it is of the one its box stands in, a little
     // behind it, or the mask's pick between them flickers along it.
     out.pos = world - vec3(0.0, 0.125, 0.0) - FACE_DIRS[dir] * 0.25;
@@ -784,10 +785,9 @@ fn fs_lod(v: LodOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    let uv = fract(in.uv);
-    let nuv = nearest_uv(in.size, uv, du, dv);
-    var albedo = sample(in, nuv, du, dv);
     if (v.flags & LOD_CUTOUT) != 0u {
+        let nuv = nearest_uv(in.size, fract(in.uv), du, dv);
+        var albedo = sample(in, linear_mipped, nuv, du, dv);
         if (v.flags & LOD_LEAVES) != 0u {
             albedo = vec4(albedo.rgb * albedo.a, 1.0);
         } else if albedo.a <= 0.1 {
@@ -795,16 +795,28 @@ fn fs_lod(v: LodOut) -> @location(0) vec4<f32> {
         }
         return vec4(shade(in, albedo).rgb, 1.0);
     }
+    var albedo = sample_lod(in, du, dv);
     let cover = smoothstep(0.1, 0.6, albedo.a);
     let tinted = (v.flags & LOD_TINTED) != 0u;
     albedo = vec4(mix(select(albedo.rgb, vec3(1.0), tinted), albedo.rgb, cover), 1.0);
     if (v.flags & COVER_WALL) != 0u {
-        let leaf_uv = nearest_uv(f32(v.flags >> COVER_SIZE_SHIFT), uv, du, dv);
-        let plant = textureSampleGrad(textures[v.pattern_layer], linear_mipped, leaf_uv, du, dv);
+        let leaf_uv = lod_filter_uv(f32(v.flags >> COVER_SIZE_SHIFT), in.uv, du, dv);
+        let plant = textureSampleGrad(textures[v.pattern_layer], linear_repeat_mipped, leaf_uv, du, dv);
         let leaf = dot(plant.rgb, vec3(0.2126, 0.7152, 0.0722));
         albedo = vec4(albedo.rgb * mix(0.75, 1.25 + 0.35 * leaf, plant.a), 1.0);
     }
     return vec4(shade(in, albedo).rgb, 1.0);
+}
+
+fn lod_filter_uv(size: f32, uv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>) -> vec2<f32> {
+    // Snap magnified texels only. A minified axis needs a continuously moving filter footprint.
+    let footprint2 = (du * du + dv * dv) * (size * size);
+    return mix(nearest_uv(size, uv, du, dv), uv, smoothstep(vec2(0.25), vec2(1.0), footprint2));
+}
+
+fn sample_lod(in: VOut, du: vec2<f32>, dv: vec2<f32>) -> vec4<f32> {
+    let uv = lod_filter_uv(in.size, in.uv, du, dv);
+    return sample(in, linear_repeat_mipped, uv, du, dv);
 }
 
 // A see-through surface far off (a sea), as a near liquid's top is drawn: its picture's own
@@ -820,8 +832,7 @@ fn fs_lod_surface(v: LodOut) -> @location(0) vec4<f32> {
     if shown_by_cubes(in.pos, 1u) {
         discard;
     }
-    let nuv = nearest_uv(in.size, fract(in.uv), du, dv);
-    return through_world_atmosphere(shade(in, sample(in, nuv, du, dv)), in.rel, in.clip.xy);
+    return through_world_atmosphere(shade(in, sample_lod(in, du, dv)), in.rel, in.clip.xy);
 }
 
 struct FarDraw {

@@ -81,9 +81,8 @@ fn strata_pair(x: i32, z: i32, y: i32, biome: i32, top: i32, under: i32) -> vec2
     } else if strata_fbm(desc[o + STRATA_SAND_SEED], x, z, 300) + edge * 3 / 4 > ONE / 8 {
         host = desc[o + STRATA_SANDSTONE];
     }
-    let exposed = ocean && strata_fbm(desc[o + STRATA_SEABED_SEED], x, z, 700) > 400;
-    let t = select(top, host, top == desc[D_STONE] || (exposed && strata_soil(o, top)));
-    let u = select(under, host, under == desc[D_STONE] || strata_soil(o, under) || under == desc[o + STRATA_SNOW] || under == desc[o + STRATA_SNOWY_GRASS]);
+    let t = select(top, host, top == desc[D_STONE]);
+    let u = select(under, host, under == desc[D_STONE] || (!ocean && strata_soil(o, under)) || under == desc[o + STRATA_SNOW] || under == desc[o + STRATA_SNOWY_GRASS]);
     return vec2<i32>(t, u);
 }
 
@@ -915,7 +914,12 @@ fn lerp2(a: vec2<i32>, b: vec2<i32>, t: i32) -> vec2<i32> {
 fn cave_plane(grid: vec2<i32>, y: i32, weight: vec2<i32>) -> vec2<i32> {
     let x = grid.x;
     let z = grid.y;
-    let a = lerp2(cave_node(x, y, z), cave_node(x + 4, y, z), weight.x);
+    // Coarse LOD samples lie on the cave lattice.
+    let first = cave_node(x, y, z);
+    if all(weight == vec2(0)) {
+        return first;
+    }
+    let a = lerp2(first, cave_node(x + 4, y, z), weight.x);
     let b = lerp2(cave_node(x, y, z + 4), cave_node(x + 4, y, z + 4), weight.x);
     return lerp2(a, b, weight.y);
 }

@@ -412,6 +412,7 @@ pub fn engine_configs(keys: &[(String, String)]) -> Vec<RawEntry> {
         // The world drawn at this part of the screen's size and stretched over it; the interface
         // stays sharp. What a phone's GPU needs, most of its time going to pixels.
         number("core:render_scale", ck::FLOAT, if phone { 0.6 } else { 1.0 }, 0.25, 1.0, 0.05),
+        number("core:msaa", ck::CHOICE, 0.0, 0.0, 3.0, 0.0).set(c::CHOICES, ["off", "2x", "4x", "8x"].map(String::from).to_vec()),
         number("core:view_distance", ck::INT, 12.0, 2.0, 64.0, 1.0),
         // Distant terrain beyond the view (`client::lod`), in cubes; 0 off.
         number("core:lod_distance", ck::INT, if phone { 32.0 } else { 256.0 }, 0.0, 1_048_576.0, 16.0).tag("config.logarithmic"),
@@ -493,6 +494,7 @@ pub fn engine_configs(keys: &[(String, String)]) -> Vec<RawEntry> {
             "core:video",
             &[
                 "render_scale",
+                "msaa",
                 "brightness",
                 "lod_distance",
                 "lod_detail",

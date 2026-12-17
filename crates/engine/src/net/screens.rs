@@ -262,9 +262,12 @@ impl Screen for Multiplayer {
                             } else {
                                 entry.name.clone()
                             };
-                            ui.container(Style::default().w(0.0).grow(), |ui| {
-                                ui.text(text::plain(&caption), "default");
-                            });
+                            let title = ui.text(text::plain(&caption), "default");
+                            ui.nodes[title].style = Style::default().w(0.0).grow();
+                            if let Some(t) = ui.text_mut(title) {
+                                t.wrap = false;
+                                t.fit = true;
+                            }
                             let address = entry.address.clone();
                             button(ui, cx, "multiplayer.join", &[], 65.0, move |c| c.requests.push(Request::Join(address.clone())));
                             let edit = entry.clone();

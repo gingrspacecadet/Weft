@@ -200,9 +200,13 @@ Two calls change the box you just added:
 
 **Sharing a model file:** blocks can share one with `.model_file("some_mod:hollow_log")`. The file leaves some textures open as named slots (like `#inside`), and `.model_texture("inside", "stripped_oak_log")` fills the slot for this block. See [models](models.md#blocks-and-items) for how to define slots. Both calls also work inside `.states(..)`.
 
+### Movement and placement
+
+By default the hitbox also stops walkers. Use `.collision_box([0.0; 3], [16.0, 24.0, 16.0])` on a fence to stop them higher up while leaving room to place a block above it. Each call adds a box to the physical shape. Picking and placement keep the original hitbox. Use `.camera_through()` to let a third-person camera pass through.
+
 ### Hitbox
 
-The **hitbox** stops walkers. `.hitbox(min, max)` adds one box per call, the parameters are two corners in 1/16 units (`min` is the west, bottom, north corner). A slab:
+The **hitbox** defines the outline and space the block occupies. `.hitbox(min, max)` adds one box per call, the parameters are two corners in 1/16 units (`min` is the west, bottom, north corner). A slab:
 
 ```rust
 .hitbox([0.0, 0.0, 0.0], [16.0, 8.0, 16.0])
@@ -294,7 +298,7 @@ In a command:
 
 Build the model as if the block faces north, top up.
 
-`.axis()` adds an `axis` property (`y`, `x` or `z`), set from the face the player clicked. Build the model standing up (along `y`) and the engine lays it along the axis automatically (like a log).
+`.axis()` adds an `axis` property (`y`, `x` or `z`), set from the face the player clicked. Use `.axis_toward(toward)` to choose a direction as for `.facing(toward)`. Build the model standing up (along `y`) and the engine lays it along the axis automatically (like a log).
 
 ### Custom turns
 
@@ -386,6 +390,8 @@ For more hooks, see [events](events.md). This section lists events exclusive to 
 - By default a sneaking player can use a block only with empty hands. `.sneak_use(sneak_use::ALWAYS)` sends every sneaking click to `on_use`, and you check `u.sneaking()` yourself. `sneak_use::NEVER` sends none even if sneaking with empty hands.
 
 `on_place` and `on_break` run for this block only: `actions::PLACE_BLOCK` and `actions::BREAK_BLOCK` cover every block.
+
+For a block that sometimes lets a click through, use `.preview_placement(|state, stack, face, sneak| ...)`. Return true when the client should try the usual placement outline. Keep this predicate free of side effects. The server still runs the use callback.
 
 ## Hazards
 

@@ -378,6 +378,8 @@ pub struct WorldRenderer {
     lod: FxHashMap<super::lod::TileKey, (Alloc, super::lod::Counts, (i32, i32), i32)>,
     lod_quads: usize,
     pub lod_draw: Vec<(super::lod::TileKey, f32)>,
+    lod_records: Vec<(DrawRecord, [i32; 6])>,
+    lod_order: Vec<usize>,
     pub(super) lod_shadow_tiles: Vec<(super::lod::TileKey, f32)>,
     pub(super) lod_shadow_hole: i32,
     pub lod_half: u32,
@@ -386,11 +388,11 @@ pub struct WorldRenderer {
     quads: Pool,
     /// Index into its region's meshes by key. A frame culls the regions, then goes through the
     /// meshes of the ones seen, nearest first, in parallel.
-    meshes: FxHashMap<MeshKey, usize>,
+    meshes: FxHashMap<MeshKey, (usize, bool)>,
     regions: FxHashMap<(u64, IVec3), Vec<(MeshKey, GpuMesh)>>,
     /// Meshes the CPU has nothing to do for each frame, there being no translucent draws: they are
     /// in `table` and not in `regions`.
-    table_only: FxHashMap<MeshKey, GpuMesh>,
+    table_only: FxHashMap<MeshKey, Vec<(MeshKey, GpuMesh)>>,
     table: CubeTable,
     globals: Vec<BufferId>,
     origins: Vec<(BufferId, u32)>,
@@ -552,6 +554,8 @@ impl WorldRenderer {
             lod: FxHashMap::default(),
             lod_quads: 0,
             lod_draw: Vec::new(),
+            lod_records: Vec::new(),
+            lod_order: Vec::new(),
             lod_shadow_tiles: Vec::new(),
             lod_shadow_hole: 0,
             lod_half: 0,
@@ -800,22 +804,22 @@ impl WorldRenderer {
     }
 
     pub fn remove(&mut self, key: MeshKey) {
-        let m = if let Some(m) = self.table_only.remove(&key) {
-            m
+        let Some((i, opaque)) = self.meshes.remove(&key) else { return };
+        let regions = if opaque {
+            &mut self.table_only
         } else {
-            let Some(i) = self.meshes.remove(&key) else { return };
             self.sorted.remove(&key);
-            let r = region_of(key);
-            let list = self.regions.get_mut(&r).unwrap();
-            let (_, m) = list.swap_remove(i);
-            if let Some(&(moved, _)) = list.get(i) {
-                self.meshes.insert(moved, i);
-            }
-            if list.is_empty() {
-                self.regions.remove(&r);
-            }
-            m
+            &mut self.regions
         };
+        let r = region_of(key);
+        let list = regions.get_mut(&r).unwrap();
+        let (_, m) = list.swap_remove(i);
+        if let Some(&(moved, _)) = list.get(i) {
+            self.meshes.get_mut(&moved).unwrap().0 = i;
+        }
+        if list.is_empty() {
+            regions.remove(&r);
+        }
         if key.0 == 0 {
             self.sun_animated.remove(&key.1);
             self.invalidate_sun_at(key.1);
@@ -954,6 +958,7 @@ impl WorldRenderer {
             let size = crate::gpu_layout::forest::VIEWS * crate::gpu_layout::forest::FRAME;
             let tex = gpu.create_texture(
                 &TextureDesc {
+                    samples: 1,
                     width: size,
                     height: crate::gpu_layout::forest::ELEVATIONS * crate::gpu_layout::forest::FRAME,
                     mips: mips.len() as u32,
@@ -1096,9 +1101,9 @@ impl WorldRenderer {
         }
         self.sorted_from = Some(at);
         let began = std::time::Instant::now();
-        let redone: Vec<MeshKey> = self
+        let mut redone: Vec<_> = self
             .sorted
-            .par_iter_mut()
+            .iter_mut()
             .filter_map(|(key, s)| {
                 let eye = if key.0 == 0 { cam } else { frames.iter().find(|f| f.0 == key.0)?.1.to_local(cam) };
                 let here = eye - (key.1 * 16).as_dvec3();
@@ -1111,17 +1116,18 @@ impl WorldRenderer {
                 }
                 s.seen_from = Some(block);
                 let eye = (here * f64::from(crate::gpu_layout::quad::POS_SCALE) * 2.0).as_ivec3();
-                s.quads.sort_unstable_by_key(|q| {
-                    let m = crate::gpu_layout::quad_middle(q);
-                    let d = [m[0] - eye.x, m[1] - eye.y, m[2] - eye.z].map(|v| v as i64);
-                    std::cmp::Reverse(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
-                });
-                Some(*key)
+                Some((s, eye))
             })
             .collect();
+        redone.par_iter_mut().with_min_len(8).for_each(|(s, eye)| {
+            s.quads.sort_unstable_by_key(|q| {
+                let m = crate::gpu_layout::quad_middle(q);
+                let d = [m[0] - eye.x, m[1] - eye.y, m[2] - eye.z].map(|v| v as i64);
+                std::cmp::Reverse(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+            });
+        });
         let mut quads = 0;
-        for key in &redone {
-            let s = &self.sorted[key];
+        for (s, _) in &redone {
             quads += s.quads.len();
             gpu.write_buffer(self.quads.buffer(s.page), s.offset as u64 * 32, bytemuck::cast_slice(&s.quads));
         }
@@ -1200,12 +1206,10 @@ impl WorldRenderer {
             [u32::MAX; 6]
         };
         let mesh = GpuMesh { slots, faces, face_counts, quads, quad_counts };
-        if key.0 == 0 && face_counts[2].iter().sum::<u32>() + quad_counts[2] == 0 {
-            self.table_only.insert(key, mesh);
-            return;
-        }
-        let list = self.regions.entry(region_of(key)).or_default();
-        self.meshes.insert(key, list.len());
+        let opaque = key.0 == 0 && face_counts[2].iter().sum::<u32>() + quad_counts[2] == 0;
+        let regions = if opaque { &mut self.table_only } else { &mut self.regions };
+        let list = regions.entry(region_of(key)).or_default();
+        self.meshes.insert(key, (list.len(), opaque));
         list.push((key, mesh));
     }
 
@@ -1365,7 +1369,8 @@ impl WorldRenderer {
         // Each with its box, from the camera's cube in blocks, for the occlusion test to go by.
         // Of a tile only its sides that may face the camera, and what is beside a neighbor as
         // high only where the neighbor's pixels may give way to cubes (`lod_mask`).
-        let mut lod: Vec<(DrawRecord, [i32; 6])> = Vec::new();
+        let lod = &mut self.lod_records;
+        lod.clear();
         self.lod_drawn = 0;
         let masked = [-(self.lod_half as i32) * 16, (self.lod_half as i32 + 1) * 16];
         for &(key, fade) in &self.lod_draw {
@@ -1424,8 +1429,17 @@ impl WorldRenderer {
             }
         }
         // What is opaque first; see-through surfaces after all of it, in `draw_translucent`.
-        lod.sort_by_key(|d| (d.0.1, d.0.2, d.0.5.length_squared().to_bits()));
-        let (lod, lod_bounds): (Vec<DrawRecord>, Vec<[i32; 6]>) = lod.into_iter().unzip();
+        // Start in last frame's order. An already sorted permutation takes one scan.
+        // The original index breaks ties exactly as the stable record sort did.
+        let order = &mut self.lod_order;
+        if order.len() != lod.len() {
+            order.clear();
+            order.extend(0..lod.len());
+        }
+        order.sort_unstable_by_key(|&i| {
+            let d = &lod[i].0;
+            (d.1, d.2, d.5.length_squared().to_bits(), i)
+        });
         let lods = lod.len() as u32;
         let n = opaque + lods + trans.len() as u32;
         let (gpu_draws, gpu_faces) = self.table.drawn_last(gpu, frame.slot);
@@ -1492,11 +1506,12 @@ impl WorldRenderer {
                     }
                 });
         }
-        for (j, d) in lod.iter().enumerate() {
-            put(opaque + j as u32, d);
+        for (j, &i) in order.iter().enumerate() {
+            put(opaque + j as u32, &lod[i].0);
         }
         let boxes = &mut gpu.mapped(obuf)[n as usize * 16..(n + 2 * lods) as usize * 16];
-        for (j, b) in lod_bounds.iter().enumerate() {
+        for (j, &i) in order.iter().enumerate() {
+            let b = &lod[i].1;
             boxes[j * 32..j * 32 + 12].copy_from_slice(bytemuck::cast_slice(&b[..3]));
             boxes[j * 32 + 16..j * 32 + 28].copy_from_slice(bytemuck::cast_slice(&b[3..]));
         }
@@ -1510,8 +1525,9 @@ impl WorldRenderer {
             }
             start += t;
         }
-        let surfaces = lod.iter().position(|d| d.1 == 2).unwrap_or(lod.len());
-        for (j, d) in lod.iter().enumerate() {
+        let surfaces = order.partition_point(|&i| lod[i].0.1 != 2);
+        for (j, &i) in order.iter().enumerate() {
+            let d = &lod[i].0;
             if j == surfaces {
                 self.translucent = runs.len();
             }
@@ -1634,24 +1650,26 @@ impl WorldRenderer {
             hi = hi.min(camera_cube + extent);
         }
         self.sun_ranges[map] = Some([lo, hi]);
-        for z in lo.z..=hi.z {
-            for x in lo.x..=hi.x {
-                for y in lo.y..=hi.y {
-                    let cube = IVec3::new(x, y, z);
-                    let center = ((cube.as_dvec3() * 16.0 + DVec3::splat(8.0)) - camera).as_vec3();
-                    if !within(center) {
-                        continue;
-                    }
-                    let key = (0, cube);
-                    let mesh = self.table_only.get(&key).or_else(|| {
-                        let index = *self.meshes.get(&key)?;
-                        self.regions
-                            .get(&region_of(key))?
-                            .get(index)
-                            .map(|(_, mesh)| mesh)
-                    });
-                    if let Some(mesh) = mesh {
-                        mesh_draws(mesh, key, Vec3::ZERO, center, 0, camera_cube, Some(view.direction), draws);
+        // The shadow volume is mostly empty sky and buried stone. Visit only resident meshes.
+        for z in (lo.z >> REGION)..=(hi.z >> REGION) {
+            for x in (lo.x >> REGION)..=(hi.x >> REGION) {
+                for y in (lo.y >> REGION)..=(hi.y >> REGION) {
+                    let r = (0, IVec3::new(x, y, z));
+                    for &(key, ref mesh) in self
+                        .table_only
+                        .get(&r)
+                        .into_iter()
+                        .chain(self.regions.get(&r))
+                        .flatten()
+                    {
+                        let cube = key.1;
+                        if cube.cmplt(lo).any() || cube.cmpgt(hi).any() {
+                            continue;
+                        }
+                        let center = ((cube.as_dvec3() * 16.0 + DVec3::splat(8.0)) - camera).as_vec3();
+                        if within(center) {
+                            mesh_draws(mesh, key, Vec3::ZERO, center, 0, camera_cube, Some(view.direction), draws);
+                        }
                     }
                 }
             }

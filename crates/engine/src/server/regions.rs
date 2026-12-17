@@ -22,6 +22,8 @@ pub struct DimSet {
     pub generating: FxHashSet<IVec3>,
     pub time: u64,
     pub day_offset: i64,
+    pub world_spawn: Option<[i32; 3]>,
+    pub spawn_radius: u32,
     /// `/time` moved the sky: players hear at once, not at the next second.
     pub day_moved: bool,
     /// A forced weather, or the moving weather field.
@@ -53,6 +55,8 @@ impl DimSet {
             generating: FxHashSet::default(),
             time: 1000,
             day_offset: 0,
+            world_spawn: None,
+            spawn_radius: 0,
             day_moved: false,
             weather: None,
             weather_until: 0,
@@ -330,7 +334,38 @@ impl DimSet {
         }
     }
 
+    pub fn player_spawn(&self, c: &Content, salt: u64) -> DVec3 {
+        let center = self.spawn_point(c);
+        let r = self.spawn_radius as i32;
+        if r == 0 {
+            return center;
+        }
+        let mut rng = crate::world::Rng(weft_noise::mix(self.seed ^ salt ^ self.time));
+        let def = &c.dims[self.id as usize];
+        for _ in 0..32 {
+            let mut roll = || (rng.next() % (2 * r as u64 + 1)) as i32 - r;
+            let (dx, dz) = (roll(), roll());
+            if dx * dx + dz * dz > r * r {
+                continue;
+            }
+            let x = (center.x.floor() as i32).saturating_add(dx);
+            let z = (center.z.floor() as i32).saturating_add(dz);
+            let Some(col) = def.column(self.seed, x, z) else { return center };
+            if col.height <= def.sea_level().unwrap_or(i32::MIN)
+                || def.carved(self.seed, x, z)
+                || crate::features::stands_near(c, def, self.id, self.seed, x, z)
+            {
+                continue;
+            }
+            return DVec3::new(x as f64 + 0.5, col.height as f64 + 1.0, z as f64 + 0.5);
+        }
+        center
+    }
+
     pub fn spawn_point(&self, c: &Content) -> DVec3 {
+        if let Some(p) = self.world_spawn {
+            return IVec3::from_array(p).as_dvec3() + DVec3::new(0.5, 0.0, 0.5);
+        }
         let def = &c.dims[self.id as usize];
         let mut pos = def.spawn_at;
         if let Some((by, cb)) = def.spawn {

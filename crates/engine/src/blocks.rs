@@ -234,7 +234,7 @@ pub(crate) fn freeze(
                     st.signal.stride = each;
                     st.signal.level = if n == 2 { at as u8 * 15 } else { at.min(15) as u8 };
                 }
-                None if st.signal.kind == abi::signal_kind::SWITCH => st.signal.level = 15,
+                None if st.signal.kind == abi::signal_kind::SWITCH && !e.has(b::MANUAL_SIGNAL) => st.signal.level = 15,
                 None => {}
             }
         }
@@ -277,6 +277,7 @@ pub(crate) fn freeze(
             out.retextures.push((e.name.clone(), retexture));
         }
         let cb = BlockCallbacks {
+            preview_placement: e.callback(b::PREVIEW_PLACEMENT),
             on_use: e.callback(b::ON_USE),
             on_neighbor: e.callback(b::ON_NEIGHBOR),
             on_scheduled: e.callback(b::ON_SCHEDULED),
@@ -454,7 +455,7 @@ fn full_key(props: &[Prop], s: u32) -> String {
 }
 
 /// What only a block as a whole has: its states leave it out.
-const BLOCK_ONLY: [&str; 26] = [
+const BLOCK_ONLY: &[&str] = &[
     b::LOOT_POOLS,
     b::INSTANCE_DATA,
     b::INSTANCE_ATTACH,
@@ -465,6 +466,8 @@ const BLOCK_ONLY: [&str; 26] = [
     b::ANIMATE_MENU,
     b::PROPS,
     b::ON_USE,
+    b::PREVIEW_PLACEMENT,
+    b::MANUAL_SIGNAL,
     b::ON_NEIGHBOR,
     b::ON_SCHEDULED,
     b::ON_CARRIED,
@@ -859,8 +862,11 @@ fn bake_state(
             .collect()
     };
     // What stops a walker: nothing at all unless it is solid, decided here once for whoever asks.
+    let physical = sixteenths(b::COLLISION_BOX);
     let collision = if flags & bf::SOLID == 0 {
         Vec::new()
+    } else if !physical.is_empty() {
+        physical
     } else if !hitbox.is_empty() {
         hitbox.clone()
     } else if model == BlockModel::Boxes {
@@ -882,7 +888,8 @@ fn bake_state(
     // Offsets in coverage records use signed 16.16 coordinates. Bound the indexing work
     // before enumerating cells, including malformed bounds read from a model file.
     let target = if flags & bf::TARGET_OUTLINE != 0 { outline.as_slice() } else { &[] };
-    let bounds = || selection.iter().chain(target);
+    let extra = if collision == selection { &[][..] } else { collision.as_slice() };
+    let bounds = || selection.iter().chain(target).chain(extra);
     let valid = bounds().all(|b| b.iter().all(|v| v.is_finite() && v.abs() < 32767.0) && (0..3).all(|i| b[i] <= b[i + 3]))
         && bounds()
             .map(|b| {
@@ -896,9 +903,11 @@ fn bake_state(
         errors.push(format!("{name}: invalid or excessively large block hitbox"));
     }
     use crate::world::placement::covered_cells;
-    let cells = if valid { covered_cells(&selection, cylinder, target, IVec3::ZERO) } else { Vec::new() };
+    let cells = if valid { covered_cells(&selection, cylinder, target, extra, IVec3::ZERO) } else { Vec::new() };
     let tall = cells.contains(&IVec3::Y)
-        && (target.is_empty() || model != BlockModel::Cross || covered_cells(&selection, cylinder, &[], IVec3::ZERO).contains(&IVec3::Y));
+        && (target.is_empty()
+            || model != BlockModel::Cross
+            || covered_cells(&selection, cylinder, &[], &[], IVec3::ZERO).contains(&IVec3::Y));
     let own: [u32; 6] = if model == BlockModel::None { [0; 6] } else { std::array::from_fn(|i| tex(&faces[i])) };
     let item_face = match s.get::<u8>(b::ITEM_FACE) {
         Some(f) => Some(f),

@@ -56,8 +56,7 @@ impl Dim {
             let wear = blocking
                 .wear_base
                 .saturating_add((d.amount * blocking.wear_factor).floor().max(0.0) as u32);
-            self.entities
-                .set_slot(id, slot, crate::stack::worn(c, stack, wear));
+            super::actions::wear(c, self, id, slot, wear);
         }
         if disable > 0.0 {
             if let Some(e) = self.entities.get_mut(id) {

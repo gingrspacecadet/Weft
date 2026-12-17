@@ -25,7 +25,7 @@ use crate::world::Cube;
 mod region_index;
 use region_index::RegionIndex;
 
-const REGION: i32 = 8;
+pub(crate) const REGION: i32 = 8;
 const ENTRIES: usize = (REGION * REGION * REGION) as usize;
 
 /// Save layout version: worlds of another one are not opened (no conversions before release).
@@ -52,6 +52,8 @@ pub struct WorldMeta {
     pub edits: Vec<(String, String)>,
     /// Cubes kept loaded per dimension (`server::forced`).
     pub forced: Vec<(String, String)>,
+    pub world_spawn: Option<[i32; 3]>,
+    pub spawn_radius: u32,
     pub next_entity: u64,
     /// The world's settings (`config_scope::WORLD`: game rules, `/rule`).
     pub configs: Vec<(String, f64)>,
@@ -79,6 +81,8 @@ impl WorldMeta {
             seed: 0,
             last_played: 0,
             times: Vec::new(),
+            world_spawn: None,
+            spawn_radius: 0,
             day_offsets: Vec::new(),
             ops: Vec::new(),
             weather: Vec::new(),
@@ -97,6 +101,15 @@ impl WorldMeta {
                 "format" => m.format = v.parse().unwrap_or(1),
                 "seed" => m.seed = v.parse().unwrap_or(0),
                 "last_played" => m.last_played = v.parse().unwrap_or(0),
+                "world_spawn" => {
+                    m.world_spawn = v
+                        .split_whitespace()
+                        .map(str::parse)
+                        .collect::<Result<Vec<i32>, _>>()
+                        .ok()
+                        .and_then(|a| a.try_into().ok())
+                }
+                "spawn_radius" => m.spawn_radius = v.parse::<u32>().unwrap_or(0).min(32767),
                 "next_entity" => m.next_entity = v.parse().unwrap_or(1),
                 "game_mode" => m.game_mode = crate::world::GameMode::parse(v).unwrap_or_default(),
                 "cheats" => m.cheats = v != "false",
@@ -159,6 +172,12 @@ impl WorldMeta {
         }
         for (key, level) in &self.ops {
             s.push_str(&format!("op.{key} = {level}\n"));
+        }
+        if let Some([x, y, z]) = self.world_spawn {
+            s.push_str(&format!("world_spawn = {x} {y} {z}\n"));
+        }
+        if self.spawn_radius != 0 {
+            s.push_str(&format!("spawn_radius = {}\n", self.spawn_radius));
         }
         for (d, t) in &self.day_offsets {
             s.push_str(&format!("day_offset.{d} = {t}\n"));
@@ -223,6 +242,8 @@ pub fn create(saves: &Path, name: &str, seed: u64) -> WorldMeta {
         seed,
         last_played: now_secs(),
         times: Vec::new(),
+        world_spawn: None,
+        spawn_radius: 0,
         day_offsets: Vec::new(),
         ops: Vec::new(),
         weather: Vec::new(),

@@ -367,6 +367,11 @@ impl FeatureBuilder<'_> {
         let v = abi::Variant { name: crate::qualify_matcher(self.reg.ns, what), block: block.name().to_string() };
         self.push(&f::REPLACES_WITH, v)
     }
+    /// For each `host/name` tag use the unique block tagged `variants/name`.
+    /// Unpaired hosts keep the normal replacement. First matching rule wins.
+    pub fn replaces_by_tag(self, host: &str, variants: &str) -> Self {
+        self.push(&f::REPLACES_WITH, abi::Variant { name: format!("#{host}/*"), block: format!("#{variants}/*") })
+    }
     /// Share of its blocks left out where they would touch air, as vanilla's ores in caves (0.5
     /// for most of them).
     pub fn exposed(self, share: f32) -> Self {

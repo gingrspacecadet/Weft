@@ -26,7 +26,6 @@ pub mod salt {
     pub const CLIMB: u64 = 0x51E1;
     pub const WORN: u64 = 0xE01D;
     pub const RIDGES: u64 = 0x06E0;
-    pub const SEABED: u64 = 0x5EA0;
     pub const STRATA_EDGE: u64 = WORN ^ 0xED6E;
     pub const STRATA_MARBLE: u64 = 0x4D415242;
     pub const STRATA_SAND: u64 = 0x5A4D;

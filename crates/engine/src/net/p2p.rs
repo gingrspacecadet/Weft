@@ -66,7 +66,7 @@ pub fn player_key(run_dir: &Path) -> String {
         })
 }
 
-/// Hash over mods and every registered name: equal hash means equal runtime ids.
+/// Shared mods and names that cross the wire by runtime id.
 pub fn content_hash() -> u64 {
     let c = crate::content::content();
     let mut h = weft_noise::FNV;
@@ -110,7 +110,13 @@ pub fn content_hash() -> u64 {
         .iter()
         .map(|s| &s.name)
         .chain(c.game.particles.iter().map(|p| &p.name))
-        .chain(c.game.configs.iter().map(|k| &k.name))
+        .chain(
+            c.game
+                .configs
+                .iter()
+                .filter(|k| k.synced())
+                .map(|k| &k.name),
+        )
     {
         eat(n);
     }

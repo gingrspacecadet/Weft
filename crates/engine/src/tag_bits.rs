@@ -58,5 +58,6 @@ pub mod block {
         (b::IMMOVABLE, f::IMMOVABLE),
         (b::SIGNAL_BLOCKER, f::SIGNAL_BLOCKER),
         (b::NOT_STOOD_ON, f::NOT_STOOD_ON),
+        (b::CAMERA_THROUGH, f::CAMERA_THROUGH),
     ];
 }

@@ -82,7 +82,7 @@ pub enum Out {
 pub struct Batch {
     pub resets: u64,
     pub whole: bool,
-    pub out: Vec<Out>,
+    pub out: std::vec::IntoIter<Out>,
     pub landings: Vec<u64>,
 }
 
@@ -441,7 +441,7 @@ impl Terrain {
                     .send(Batch {
                         resets: self.epoch,
                         whole: std::mem::take(&mut self.whole),
-                        out: std::mem::take(&mut self.out),
+                        out: std::mem::take(&mut self.out).into_iter(),
                         landings: std::mem::take(&mut self.landings),
                     })
                     .is_err()
@@ -735,21 +735,17 @@ impl Terrain {
     /// Asks for the missing cubes of a column between two heights, from the top down, up to a
     /// total of `limit` being made. Returns whether it got to the bottom.
     fn ask_down(&mut self, col: IVec2, lo: i32, hi: i32, limit: usize) -> bool {
-        let mut complete = true;
-        let mut list = Vec::new();
         for y in (lo..=hi).rev() {
             let pos = IVec3::new(col.x, y, col.y);
             if !self.missing(pos) {
                 continue;
             }
-            if self.generating.len() + self.waiting.len() + list.len() >= limit {
-                complete = false;
-                break;
+            if self.generating.len() + self.waiting.len() >= limit {
+                return false;
             }
-            list.push(pos);
+            self.ask_cube(pos);
         }
-        self.ask_column(list);
-        complete
+        true
     }
 
     /// Neither here, nor coming from the server or the workers.
@@ -806,32 +802,23 @@ impl Terrain {
         while self.generating.len() + self.waiting.len() < budget {
             let Some(pos) = self.wanted.pop() else { break };
             if self.missing(pos) {
-                self.ask_column(vec![pos]);
+                self.ask_cube(pos);
             }
         }
     }
 
-    /// Has the cubes `list` of one cube column made: on the GPU when it can, else on a worker.
-    fn ask_column(&mut self, list: Vec<IVec3>) {
+    fn ask_cube(&mut self, pos: IVec3) {
+        self.generating.insert(pos);
         let c = content();
         let (tx, epoch, dim, seed, edits) = (self.gen_tx.clone(), self.epoch, self.dim, self.seed, self.edits.clone());
         let def = &c.dims[dim as usize];
-        let gpu = self
-            .gpu
-            .as_ref()
-            .filter(|g| g.1.load(Ordering::Relaxed))
-            .map(|g| g.0.clone());
-        let (on_gpu, on_cpu): (Vec<IVec3>, Vec<IVec3>) = list
-            .into_iter()
-            .partition(|p| gpu.is_some() && self.gpu_able && p.y >= def.min_cube_y && p.y <= def.max_cube_y);
-        self.generating.extend(on_gpu.iter().chain(&on_cpu));
-        if let Some(gpu) = gpu {
-            for pos in on_gpu {
-                let _ = gpu.send(super::terrain_gpu::Job { epoch, dim, seed, pos, edits: edits.clone(), done: tx.clone() });
-            }
-        }
-        for pos in on_cpu {
-            let (tx, edits) = (tx.clone(), edits.clone());
+        if self.gpu_able
+            && (def.min_cube_y..=def.max_cube_y).contains(&pos.y)
+            && let Some((gpu, on)) = &self.gpu
+            && on.load(Ordering::Relaxed)
+        {
+            let _ = gpu.send(super::terrain_gpu::Job { epoch, dim, seed, pos, edits, done: tx });
+        } else {
             crate::background().spawn(move || {
                 let mut cube = crate::server::dim::generate(c, dim, seed, pos);
                 crate::server::dim::prepare(c, dim, &edits, pos, &mut cube);

@@ -93,6 +93,9 @@ pub fn gui_scale() -> u32 {
 pub fn render_scale() -> f32 {
     number("core:render_scale") as f32
 }
+pub fn msaa_samples() -> u32 {
+    1 << number("core:msaa") as u32
+}
 pub fn view_distance() -> i32 {
     number("core:view_distance") as i32
 }

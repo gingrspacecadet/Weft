@@ -154,7 +154,7 @@ impl SunShadow {
             (texture, FAR_OFFSET + (map - 1) as u64 * FAR_MAP_BYTES)
         };
         list.push(Cmd::Barrier);
-        list.push(Cmd::BeginPass { color: None, depth: Some((texture, Some(0.0))) });
+        list.push(Cmd::BeginPass { resolve: None, color: None, depth: Some((texture, Some(0.0))) });
         list.append(draws);
         list.push(Cmd::EndPass);
         list.push(Cmd::CopyDepthToBuffer { depth: texture, buffer: self.depth, offset });
@@ -179,7 +179,7 @@ fn light_basis(direction: Vec3) -> DMat3 {
 
 fn make_texture(gpu: &mut dyn Backend, size: u32) -> TextureId {
     gpu.create_texture(
-        &TextureDesc { width: size, height: size, mips: 1, format: Format::Depth32, render_target: true },
+        &TextureDesc { samples: 1, width: size, height: size, mips: 1, format: Format::Depth32, render_target: true },
         "sun shadow depth",
     )
 }

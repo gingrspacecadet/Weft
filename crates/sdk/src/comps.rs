@@ -562,6 +562,7 @@ pub mod block {
     use crate::kind::Block;
     use crate::{Component, Text};
     pub static PROPS: Component<Vec<abi::BlockProp>, Block> = Component::named(b::PROPS);
+    pub static PREVIEW_PLACEMENT: Component<Callback, Block> = Component::named(b::PREVIEW_PLACEMENT);
     pub static ON_USE: Component<Callback, Block> = Component::named(b::ON_USE);
     pub static ON_NEIGHBOR: Component<Callback, Block> = Component::named(b::ON_NEIGHBOR);
     pub static ON_SCHEDULED: Component<Callback, Block> = Component::named(b::ON_SCHEDULED);
@@ -595,6 +596,7 @@ pub mod block {
     pub static TURNS: Component<[u8; 6], Block> = Component::named(b::TURNS);
     pub static TURN: Component<u8, Block> = Component::named(b::TURN);
     pub static BOXES: Component<Vec<abi::ModelBox>, Block> = Component::named(b::BOXES);
+    pub static COLLISION_BOX: Component<Vec<[f32; 6]>, Block> = Component::named(b::COLLISION_BOX);
     pub static HITBOX: Component<Vec<[f32; 6]>, Block> = Component::named(b::HITBOX);
     pub static CYLINDER: Component<[f32; 3], Block> = Component::named(b::CYLINDER);
     pub static OUTLINE: Component<Vec<[f32; 6]>, Block> = Component::named(b::OUTLINE);

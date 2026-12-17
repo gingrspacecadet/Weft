@@ -1559,6 +1559,19 @@ struct PushPlan {
 }
 
 impl Dim {
+    pub fn set_signal(&mut self, id: u64, c: &Content, at: IVec3, level: u8) -> bool {
+        let Some(state) = self.seen(id, at) else { return false };
+        let s = &c.states[state as usize].signal;
+        if s.kind != sk::SWITCH || s.levels != 0 || s.level != 0 {
+            return false;
+        }
+        let Some(part) = self.resident(id, at, state) else { return false };
+        let space = self.space_mut(id);
+        let site = Site::of(c, at, part, space.get(at).unwrap_or(AIR), space.layout(at));
+        space.signals.set_outputs(site, [level.min(15); 6]);
+        true
+    }
+
     pub fn power_at(&self, c: &Content, id: u64, at: IVec3) -> u8 {
         let space = self.space(id);
         let view = self.signal_view(id);

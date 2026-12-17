@@ -39,7 +39,7 @@ pub struct ModsScreen {
 enum State {
     /// Loaded, from the game or a mod folder: nothing to download.
     Local,
-    /// A zip from the catalog: the version it is, the newer one that fits if there is one.
+    /// A mod from the catalog: the version it is, the newer one that fits if there is one.
     Installed { have: String, newer: Option<String> },
     /// In the catalog and fits this game.
     Get { version: String },
@@ -56,7 +56,7 @@ struct Row {
     /// From the index: whether its build was read by a maintainer.
     verified: Option<bool>,
     state: State,
-    /// A zip in the player's `mods`.
+    /// A catalog folder or zip in the player's `mods`.
     removable: bool,
     /// Loaded or turned off by the player: its light.
     toggle: bool,
@@ -75,9 +75,10 @@ impl ModsScreen {
                 if known_mods().any(|o| {
                     o.id == m.id
                         && (o.source.parent() != Some(dir)
-                            || o.source
-                                .extension()
-                                .is_none_or(|e| !e.eq_ignore_ascii_case("zip")))
+                            || (!mod_index::managed(&o.source)
+                                && o.source
+                                    .extension()
+                                    .is_none_or(|e| !e.eq_ignore_ascii_case("zip"))))
                 }) {
                     return (State::Local, None);
                 }

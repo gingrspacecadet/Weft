@@ -35,6 +35,9 @@ pub mod sky_objects;
 /// Vanilla's blocks.
 pub mod blocks;
 
+/// Register ore families and their host rocks.
+pub mod ores;
+
 /// Vanilla's menus.
 pub mod menus;
 

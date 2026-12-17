@@ -162,6 +162,11 @@ impl Tooltip<'_> {
         self.replace(self.len(), 0, key, args);
     }
 
+    /// Check the current language and its English fallback without logging missing keys.
+    pub fn has_translation(&self, key: &str) -> bool {
+        unsafe { (host().tooltip_has_translation)(self.0.tooltip, Str::new(key)) != 0 }
+    }
+
     /// Translate with the language currently drawing this tooltip.
     pub fn translate(&self, key: &str, args: &[Arg]) -> String {
         let args = raw_args(args);

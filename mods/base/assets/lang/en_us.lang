@@ -758,3 +758,6 @@ block.base.sandstone_redstone_ore = Sandstone Redstone Ore
 block.base.bricks_wall = Brick Wall
 item.base.copper_shears = Copper Shears
 block.base.seat = Seat
+storage.base.take_all = Take all
+storage.base.store_all = Store main inventory
+storage.base.sort_inventory = Sort main inventory

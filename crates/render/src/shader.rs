@@ -1,7 +1,10 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 /// Parsed and validated WGSL. Backends translate it to their own format.
-pub struct Shader {
+#[derive(Clone)]
+pub struct Shader(std::sync::Arc<ShaderData>);
+
+pub struct ShaderData {
     pub module: naga::Module,
     pub info: naga::valid::ModuleInfo,
     /// Content hash of the source (a key for caching compiled modules).
@@ -9,6 +12,14 @@ pub struct Shader {
     pub push_constant_size: u32,
     /// Group 1 bindings: (binding, kind).
     pub buffers: Vec<(u32, BufferKind)>,
+}
+
+impl std::ops::Deref for Shader {
+    type Target = ShaderData;
+
+    fn deref(&self) -> &ShaderData {
+        &self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +75,6 @@ impl Shader {
         }
         buffers.sort_by_key(|b| b.0);
 
-        Ok(Shader { module, info, hash: weft_noise::fnv(full.as_bytes()), push_constant_size, buffers })
+        Ok(Shader(std::sync::Arc::new(ShaderData { module, info, hash: weft_noise::fnv(full.as_bytes()), push_constant_size, buffers })))
     }
 }

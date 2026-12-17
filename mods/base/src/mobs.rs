@@ -5,6 +5,14 @@ use weft_sdk::*;
 
 use base_api::entities::*;
 use base_api::items::{ARROW as ARROW_ITEM, BOW, EGG};
+
+value! {
+    struct Breeding { fed_until: u64, ready_at: u64 }
+}
+static BREEDING: Component<Breeding> = Component::named("base:breeding");
+static GRAIN: Tag = Tag::named("livestock_feed/grain");
+static SEEDS: Tag = Tag::named("livestock_feed/seeds");
+
 /// Ticks of whatever a mob counts: a skeleton's reload, a chicken's next egg.
 static FUSE: Component<u32> = Component::named("fuse");
 
@@ -52,6 +60,7 @@ pub fn register(r: &mut Registry) {
                 .neutral(),
         ));
     r.entity_component(&FUSE, 0u32, 0);
+    r.entity_component(&BREEDING, Breeding { fed_until: 0, ready_at: 0 }, component_flags::SAVE);
     r.entity(&SKELETON)
         .hitboxes(Hitboxes::humanoid().slim(2.0).reaching())
         .tag("hostile")
@@ -112,14 +121,18 @@ pub fn register(r: &mut Registry) {
         .attribute(&attribute::GRAVITY, 0.625)
         .projectile(Projectile::new().sticks(1200));
     r.entity(&SHEEP)
+        .attach(&BREEDING)
+        .on_interact(|e| feed(e, &SHEEP, &GRAIN))
         .hitboxes(sheep_parts())
         .tag("livestock")
         .size(0.9, 1.3)
         .max_health(8.0)
         .walk_speed(2.3)
         .passive()
-        .brain(passive());
+        .brain(passive(&GRAIN));
     r.entity(&CHICKEN)
+        .attach(&BREEDING)
+        .on_interact(|e| feed(e, &CHICKEN, &SEEDS))
         .hitboxes(chicken_parts())
         .tag("livestock")
         .size(0.4, 0.7)
@@ -129,6 +142,8 @@ pub fn register(r: &mut Registry) {
         .attach(&FUSE)
         .brain(passive_chicken());
     r.entity(&PIG)
+        .attach(&BREEDING)
+        .on_interact(|e| feed(e, &PIG, &GRAIN))
         .hitboxes(pig_parts())
         .tag("livestock")
         .sound("ambient")
@@ -138,8 +153,10 @@ pub fn register(r: &mut Registry) {
         .max_health(10.0)
         .walk_speed(2.5)
         .passive()
-        .brain(passive());
+        .brain(passive(&GRAIN));
     r.entity(&COW)
+        .attach(&BREEDING)
+        .on_interact(|e| feed(e, &COW, &GRAIN))
         .hitboxes(Hitboxes::quadruped())
         .tag("livestock")
         .sound("ambient")
@@ -149,7 +166,7 @@ pub fn register(r: &mut Registry) {
         .max_health(10.0)
         .walk_speed(2.2)
         .passive()
-        .brain(passive());
+        .brain(passive(&GRAIN));
     // Vanilla amounts; meat comes out cooked when the animal burns.
     r.loot(&ZOMBIE)
         .pool(Pool::new().items("rotten_flesh", 0, 2));
@@ -198,13 +215,15 @@ pub fn register(r: &mut Registry) {
         .pool(Pool::new().items("leather", 0, 2));
     // Natural spawning, as rules the engine runs: monsters in the dark (spiders more in deep
     // caves), animals in small herds on grass by day, rarely once the world is loaded.
-    r.natural_spawn(&ZOMBIE).light(0, 6).weight(2);
-    r.natural_spawn(&SKELETON).light(0, 6).weight(2);
-    r.natural_spawn(&SPIDER).light(0, 6);
-    r.natural_spawn(&SPIDER)
-        .light(0, 6)
-        .biome("#cave")
-        .weight(4);
+    fn monster<'a>(r: &'a mut Registry, kind: &EntityKind) -> SpawnBuilder<'a> {
+        r.natural_spawn(kind)
+            .when(!Cond::block("#leaves"))
+            .light(0, 6)
+    }
+    monster(r, &ZOMBIE).weight(2);
+    monster(r, &SKELETON).weight(2);
+    monster(r, &SPIDER);
+    monster(r, &SPIDER).biome("#cave").weight(4);
     for animal in [&PIG, &COW, &SHEEP, &CHICKEN] {
         r.natural_spawn(animal)
             .biome("#animals")
@@ -319,7 +338,7 @@ fn shoot(w: &World, id: u64, from: &EntityState, at: &EntityState) {
 
 /// A chicken: flutters down instead of falling, and lays an egg now and then.
 fn passive_chicken() -> ai::Brain {
-    passive()
+    passive(&SEEDS)
         .rule(
             ai::Rule::sensor("flutter", |ctx| {
                 let w = ctx.world();
@@ -364,11 +383,72 @@ fn in_daylight(w: &World, st: &EntityState) -> bool {
 }
 
 /// Animals run about for three seconds after being hurt, otherwise wander.
-fn passive() -> ai::Brain {
+fn feed(e: &mut EntityEvent, kind: &'static EntityKind, food: &Tag) -> bool {
+    let (w, id, player) = (e.world(), e.entity(), e.other());
+    let slot = w.selected_slot(player);
+    let inv = w.inventory(player);
+    let held = inv.get(slot);
+    if held.is_empty() || !food.on_item(held.item) {
+        return false;
+    }
+    let Some(state) = w.entity(id) else { return false };
+    let now = w.game_time();
+    let Some(b) = w.component(id, &BREEDING) else { return false };
+    if b.fed_until > now || b.ready_at > now {
+        return false;
+    }
+    let partner = ai::Nearby::new(state.pos, 4.0)
+        .kind(kind)
+        .excluding(id)
+        .nearest(&w, |n| {
+            w.component(n.id, &BREEDING)
+                .is_some_and(|b| b.fed_until > now)
+                && w.block_path_clear(id, n.pos.offset(0.0, 0.25, 0.0))
+        });
+    if let Some(other) = partner {
+        let child = w.spawn(kind, state.pos);
+        if child == 0 {
+            return false;
+        }
+        w.set_component(child, &BREEDING, Breeding { fed_until: 0, ready_at: now + 24000 });
+        for parent in [id, other.id] {
+            w.set_component(parent, &BREEDING, Breeding { fed_until: 0, ready_at: now + 6000 });
+        }
+    } else {
+        w.set_component(id, &BREEDING, Breeding { fed_until: now + 600, ready_at: 0 });
+    }
+    if !w.creative(player) {
+        inv.set(slot, consume_one(held));
+    }
+    true
+}
+
+fn passive(food: &'static Tag) -> ai::Brain {
     ai::Brain::new()
         .timid(3.0)
         .rule(ai::watch_player(6.0))
         .rule(ai::panic(1.6))
+        .rule(
+            ai::Rule::action(
+                "follow_food",
+                ai::MOVE,
+                move |ctx| {
+                    let w = ctx.world();
+                    let st = w.entity(ctx.id())?;
+                    let player = ai::Nearby::new(st.pos, 10.0)
+                        .kind(&PLAYER)
+                        .nearest(w, |n| {
+                            let held = w.inventory(n.id).get(w.selected_slot(n.id));
+                            !held.is_empty() && food.on_item(held.item)
+                        })?;
+                    let goal = if (player.pos - st.pos).length_squared() < 4.0 { st.pos } else { player.pos };
+                    Some(ai::Offer::new(player.id, 40.0).toward(goal, 1.1))
+                },
+                ai::navigate,
+            )
+            .every(5)
+            .player_notice_range(10.0),
+        )
         .rule(ai::wander(0.5, 10.0))
 }
 

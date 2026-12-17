@@ -612,7 +612,9 @@ pub fn steer(nav: &mut Nav, pos: DVec3, dims: Dims, step: f64, blocked: bool) ->
             nav.next += 1;
             continue;
         }
-        return Some((flat, rise > step + 1e-4 || blocked, tight));
+        // Brushing a jamb while lining up with a narrow opening isn't a step up.
+        // Jumping here loses ground control and can keep the mob bouncing in place.
+        return Some((flat, rise > step + 1e-4 || (blocked && !tight), tight));
     }
     nav.end.map(|p| ((p - pos).with_y(0.0), false, true))
 }

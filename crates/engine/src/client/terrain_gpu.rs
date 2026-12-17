@@ -174,7 +174,6 @@ fn strata_record(c: &Content, seed: u64, stone: u32) -> Option<[i32; strata::LEN
         (strata::RIDGES_SEED, seed(salt::RIDGES)),
         (strata::BASALT, block("base:basalt")),
         (strata::OCEAN, biome("ocean")),
-        (strata::SEABED_SEED, seed(salt::SEABED)),
         (strata::EDGE_SEED, seed(salt::STRATA_EDGE)),
         (strata::MARBLE_SEED, seed(salt::STRATA_MARBLE)),
         (strata::SAND_SEED, seed(salt::STRATA_SAND)),
@@ -462,15 +461,19 @@ impl GpuTerrain {
             for ((x, z), jobs) in columns {
                 let back = back.clone();
                 unpacking().spawn(move || {
-                    let made: Vec<(Job, Vec<u32>)> = jobs
+                    // Surface columns are independent of cube height. Cave biomes aren't.
+                    let cols = unpack_columns(back.cube(jobs[0].0));
+                    let made: Vec<_> = jobs
                         .into_iter()
-                        .map(|(i, job)| (job, back.cube(i).to_vec()))
+                        .map(|(i, job)| (job, unpack(back.cube(i))))
                         .collect();
                     drop(back);
-                    crate::features::warm(content(), made[0].0.dim, made[0].0.seed, x, z);
-                    for (job, words) in made {
-                        crate::background().spawn(move || finish(job, unpack(&words)));
-                    }
+                    crate::background().spawn(move || {
+                        crate::features::warm(content(), made[0].0.dim, made[0].0.seed, x, z);
+                        for (job, cube) in made {
+                            finish(job, cube, cols.clone());
+                        }
+                    });
                 });
             }
             s.reading[s.flight_out] = Some(back);
@@ -569,28 +572,29 @@ fn cpu(job: Job) {
     done(c, job, &mut cube);
 }
 
-/// Unpacks what the GPU made and finishes the cube like the CPU would.
-/// A cube as the GPU made it: blocks, biomes, columns.
-type Unpacked = (Vec<u32>, [u16; 256], [TerrainColumn; 256]);
-
-fn unpack(w: &[u32]) -> Unpacked {
-    let blocks: Vec<u32> = (0..4096)
-        .map(|i| (w[i / 2] >> ((i & 1) * 16)) & 0xFFFF)
-        .collect();
-    let half = |at: usize, i: usize| ((w[at + i / 2] >> ((i & 1) * 16)) & 0xFFFF) as u16;
+fn unpack_columns(w: &[u32]) -> Arc<[TerrainColumn; 256]> {
     use crate::gpu_layout::terrain::out;
-    let biomes: [u16; 256] = std::array::from_fn(|i| half(out::BIOMES as usize, i));
-    let cols: [TerrainColumn; 256] = std::array::from_fn(|i| TerrainColumn {
-        height: w[out::HEIGHTS as usize + i] as i32,
-        biome: half(out::COLUMN_BIOMES as usize, i) as u32,
-    });
-    (blocks, biomes, cols)
+    let biomes: &[u16] = bytemuck::cast_slice(&w[out::COLUMN_BIOMES as usize..]);
+    Arc::new(std::array::from_fn(|i| TerrainColumn { height: w[out::HEIGHTS as usize + i] as i32, biome: u32::from(biomes[i]) }))
 }
 
-fn finish(job: Job, (blocks, biomes, cols): Unpacked) {
+fn unpack(w: &[u32]) -> (Vec<u32>, [u16; 256]) {
+    use crate::gpu_layout::terrain::out;
+    let blocks = bytemuck::cast_slice::<u32, u16>(&w[..out::BIOMES as usize])
+        .iter()
+        .copied()
+        .map(u32::from)
+        .collect();
+    let biomes = bytemuck::cast_slice(&w[out::BIOMES as usize..out::HEIGHTS as usize])
+        .try_into()
+        .unwrap();
+    (blocks, biomes)
+}
+
+fn finish(job: Job, (blocks, biomes): (Vec<u32>, [u16; 256]), cols: Arc<[TerrainColumn; 256]>) {
     let t = std::time::Instant::now();
     let c = content();
-    let mut cube = crate::server::dim::finish_generated(c, job.dim, job.seed, job.pos, blocks, biomes, Some(Arc::new(cols)), false);
+    let mut cube = crate::server::dim::finish_generated(c, job.dim, job.seed, job.pos, blocks, biomes, Some(cols), false);
     GPU_CUBES.fetch_add(1, Ordering::Relaxed);
     if checking() {
         let want = crate::server::dim::generate(c, job.dim, job.seed, job.pos);

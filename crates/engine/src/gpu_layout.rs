@@ -269,8 +269,8 @@ pub mod terrain {
             GRANITE = 0, MARBLE = 1, SANDSTONE = 2, SNOW = 3, DIRT = 4, COARSE_DIRT = 5,
             SNOWY_GRASS = 6, GRASS = 7, SAND = 8, GRAVEL = 9, CLIMB_SEED = 10, WORN_SEED = 11,
             BEACH = 12, MOUNTAINS = 13, HIGHLANDS = 14, PEAKS = 15, SNOWY_PEAKS = 16, DESERT = 17,
-            SNOWY_PLAINS = 18, RIDGES_SEED = 19, BASALT = 20, OCEAN = 21, SEABED_SEED = 22,
-            EDGE_SEED = 23, MARBLE_SEED = 24, SAND_SEED = 25, LEN = 26,
+            SNOWY_PLAINS = 18, RIDGES_SEED = 19, BASALT = 20, OCEAN = 21,
+            EDGE_SEED = 22, MARBLE_SEED = 23, SAND_SEED = 24, LEN = 25,
         }
         /// Expression step kinds.
         expr {

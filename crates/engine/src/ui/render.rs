@@ -310,7 +310,14 @@ impl UiRenderer {
         let desc = desc.map(|d| String::from_utf8_lossy(&d).into_owned());
         let font = Font::new(&String::from_utf8_lossy(&hex), desc.as_deref().zip(img.as_ref()));
         let tex = gpu.create_texture(
-            &TextureDesc { width: font.atlas_width, height: font.atlas_height, mips: 1, format: Format::R8Unorm, render_target: false },
+            &TextureDesc {
+                samples: 1,
+                width: font.atlas_width,
+                height: font.atlas_height,
+                mips: 1,
+                format: Format::R8Unorm,
+                render_target: false,
+            },
             "font",
         );
         gpu.write_texture(tex, 0, &font.atlas);
@@ -413,7 +420,7 @@ impl UiRenderer {
                 .and_then(|img| face_of(&img))
                 .map(|rgba| {
                     let t = gpu.create_texture(
-                        &TextureDesc { width: 8, height: 8, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+                        &TextureDesc { samples: 1, width: 8, height: 8, mips: 1, format: Format::Rgba8Srgb, render_target: false },
                         "face",
                     );
                     gpu.write_texture(t, 0, &rgba);
@@ -426,8 +433,10 @@ impl UiRenderer {
         if let Some(file) = name.strip_prefix(FILE) {
             let path = file.rsplit_once('|').map_or(file, |(p, _)| p);
             let loaded = crate::assets::decode_png_file(std::path::Path::new(path)).map(|(w, h, rgba)| {
-                let t = gpu
-                    .create_texture(&TextureDesc { width: w, height: h, mips: 1, format: Format::Rgba8Srgb, render_target: false }, "file");
+                let t = gpu.create_texture(
+                    &TextureDesc { samples: 1, width: w, height: h, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+                    "file",
+                );
                 gpu.write_texture(t, 0, &rgba);
                 self.owned.push(t);
                 (gpu.texture_index(t), w, h)
@@ -443,7 +452,14 @@ impl UiRenderer {
             .and_then(|b| decode_png(&b))
             .map(|img| {
                 let t = gpu.create_texture(
-                    &TextureDesc { width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+                    &TextureDesc {
+                        samples: 1,
+                        width: img.width,
+                        height: img.height,
+                        mips: 1,
+                        format: Format::Rgba8Srgb,
+                        render_target: false,
+                    },
                     name,
                 );
                 gpu.write_texture(t, 0, &img.rgba);

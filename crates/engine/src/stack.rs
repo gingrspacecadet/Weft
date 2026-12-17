@@ -163,6 +163,7 @@ pub fn visual_key(stack: ItemStack) -> (u32, u32) {
 
 #[derive(Clone, Copy, Default)]
 pub struct Look {
+    pub hidden_bones: &'static str,
     pub model: &'static str,
     pub texture: &'static str,
     pub worn_model: &'static str,
@@ -185,6 +186,7 @@ pub fn look(stack: ItemStack) -> Look {
         texture: empty,
         worn_model: empty,
         worn_texture: empty,
+        hidden_bones: empty,
     };
     crate::host::invoke(owner, cb, &mut args);
     let keep = |s: weft_abi::Str| -> &'static str {
@@ -196,6 +198,7 @@ pub fn look(stack: ItemStack) -> Look {
         texture: keep(args.texture),
         worn_model: keep(args.worn_model),
         worn_texture: keep(args.worn_texture),
+        hidden_bones: keep(args.hidden_bones),
     };
     SEEN.write().insert(key, look);
     look

@@ -76,8 +76,13 @@ struct Frame {
     marks: u32,
 }
 
-/// What makes render passes differ: the color format and how each attachment starts.
-type PassKey = (Option<(vk::Format, vk::AttachmentLoadOp)>, Option<vk::AttachmentLoadOp>);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PassKey {
+    color: Option<(vk::Format, vk::AttachmentLoadOp)>,
+    depth: Option<vk::AttachmentLoadOp>,
+    samples: u32,
+    resolve: bool,
+}
 
 enum Upload {
     Buffer { src: (u32, u64), dst: u32, offset: u64, size: u64 },
@@ -136,6 +141,8 @@ pub struct VulkanBackend {
     buffers: Slab<Buffer>,
     textures: Slab<Texture>,
     pipelines: Slab<Pipeline>,
+    variants: PipelineVariants,
+    depth_msaa: Option<PipelineId>,
     uploads: Vec<Upload>,
     global_layout: vk::DescriptorSetLayout,
     global_pool: vk::DescriptorPool,
@@ -143,7 +150,7 @@ pub struct VulkanBackend {
     sampler_layout: vk::DescriptorSetLayout,
     sampler_pool: vk::DescriptorPool,
     sampler_set: vk::DescriptorSet,
-    samplers: [vk::Sampler; 4],
+    samplers: [vk::Sampler; SAMPLER_COUNT],
     free_tex: Vec<u32>,
     next_tex: u32,
     /// What a freed texture's slot shows until it is taken again: whoever still has its number
@@ -539,6 +546,7 @@ impl VulkanBackend {
                 sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE, false).map_err(err("sampler"))?,
                 sampler(vk::Filter::NEAREST, vk::SamplerAddressMode::CLAMP_TO_EDGE, true).map_err(err("sampler"))?,
                 sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::CLAMP_TO_EDGE, true).map_err(err("sampler"))?,
+                sampler(vk::Filter::LINEAR, vk::SamplerAddressMode::REPEAT, true).map_err(err("sampler"))?,
             ];
 
             let mut flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
@@ -654,6 +662,8 @@ impl VulkanBackend {
                 buffers: Slab::default(),
                 textures: Slab::default(),
                 pipelines: Slab::default(),
+                variants: PipelineVariants::default(),
+                depth_msaa: None,
                 uploads: Vec::new(),
                 global_layout,
                 global_pool,
@@ -674,7 +684,7 @@ impl VulkanBackend {
             };
             backend.recreate_swapchain()?;
             let blank = backend.create_texture(
-                &TextureDesc { width: 1, height: 1, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+                &TextureDesc { samples: 1, width: 1, height: 1, mips: 1, format: Format::Rgba8Srgb, render_target: false },
                 "freed slot",
             );
             backend.write_texture(blank, 0, &[0; 4]);
@@ -950,6 +960,7 @@ impl VulkanBackend {
                 let sizes = [
                     vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 8192 },
                     vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1024 },
+                    vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 16 },
                 ];
                 let pool = unsafe {
                     self.device.create_descriptor_pool(
@@ -1012,25 +1023,26 @@ impl VulkanBackend {
         }
         let mut attachments = Vec::new();
         let mut color_ref = Vec::new();
-        if let Some((format, load)) = key.0 {
+        let samples = vk::SampleCountFlags::from_raw(key.samples);
+        if let Some((format, load)) = key.color {
             color_ref.push(vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL });
             attachments.push(
                 vk::AttachmentDescription::default()
                     .format(format)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .load_op(load)
-                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .store_op(if key.resolve { vk::AttachmentStoreOp::DONT_CARE } else { vk::AttachmentStoreOp::STORE })
                     .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
             );
         }
         let depth_ref =
             vk::AttachmentReference { attachment: attachments.len() as u32, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
-        if let Some(load) = key.1 {
+        if let Some(load) = key.depth {
             attachments.push(
                 vk::AttachmentDescription::default()
                     .format(DEPTH_FORMAT)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .load_op(load)
                     .store_op(vk::AttachmentStoreOp::STORE)
                     .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
@@ -1042,8 +1054,22 @@ impl VulkanBackend {
         let mut subpass = vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&color_ref);
-        if key.1.is_some() {
+        if key.depth.is_some() {
             subpass = subpass.depth_stencil_attachment(&depth_ref);
+        }
+        let resolve_ref =
+            [vk::AttachmentReference { attachment: attachments.len() as u32, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
+        if key.resolve {
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(key.color.unwrap().0)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+            subpass = subpass.resolve_attachments(&resolve_ref);
         }
         let subpasses = [subpass];
         let pass = unsafe {
@@ -1331,7 +1357,7 @@ impl VulkanBackend {
                         if t.layout != vk::ImageLayout::UNDEFINED {
                             continue;
                         }
-                        let depth = t.index == u32::MAX;
+                        let depth = t.desc.format == Format::Depth32;
                         let (range, new) = if depth {
                             (depth_range(), vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                         } else {
@@ -1471,8 +1497,8 @@ impl VulkanBackend {
     fn spirv(&self, shader: &Shader, stage: naga::ShaderStage, entry: &str) -> Result<vk::ShaderModule, Error> {
         let mut options = naga::back::spv::Options::default();
         options.lang_version = (1, 3);
-        // The prelude's samplers, group 0 bindings 1 to 4, are a set of their own here.
-        for binding in 1..5 {
+        // The prelude's samplers are a set of their own here.
+        for binding in 1..=SAMPLER_COUNT as u32 {
             options.binding_map.insert(
                 naga::ResourceBinding { group: 0, binding },
                 naga::back::spv::BindingInfo { descriptor_set: SAMPLER_SET, binding: binding - 1, binding_array_size: None },
@@ -1494,7 +1520,11 @@ impl VulkanBackend {
         }
     }
 
-    fn layout_for(&self, shader: &Shader) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, Vec<(u32, vk::DescriptorType)>), Error> {
+    fn layout_for(
+        &self,
+        shader: &Shader,
+        depth_input: bool,
+    ) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, Vec<(u32, vk::DescriptorType)>), Error> {
         let buffers: Vec<(u32, vk::DescriptorType)> = shader
             .buffers
             .iter()
@@ -1506,7 +1536,7 @@ impl VulkanBackend {
                 (b, ty)
             })
             .collect();
-        let bindings: Vec<_> = buffers
+        let mut bindings: Vec<_> = buffers
             .iter()
             .map(|&(b, ty)| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -1516,6 +1546,15 @@ impl VulkanBackend {
                     .stage_flags(vk::ShaderStageFlags::ALL)
             })
             .collect();
+        if depth_input {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            );
+        }
         unsafe {
             let set_layout = self
                 .device
@@ -1532,6 +1571,80 @@ impl VulkanBackend {
                 .create_pipeline_layout(&info, None)
                 .map_err(err("pipeline layout"))?;
             Ok((layout, set_layout, buffers))
+        }
+    }
+
+    fn create_compute_pipeline(&mut self, desc: &ComputeDesc, depth_input: bool) -> Result<PipelineId, Error> {
+        let cs = self.spirv(desc.shader, naga::ShaderStage::Compute, desc.entry)?;
+        let (layout, set_layout, buffers) = self.layout_for(desc.shader, depth_input)?;
+        let name = CString::new(desc.entry).unwrap();
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(cs)
+            .name(&name);
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout);
+        let result = unsafe {
+            self.device
+                .create_compute_pipelines(self.pipeline_cache, &[info], None)
+        };
+        unsafe { self.device.destroy_shader_module(cs, None) };
+        let raw = result.map_err(|(_, e)| Error(format!("compute pipeline {}: {e:?}", desc.label)))?[0];
+        self.cache_dirty = true;
+        Ok(PipelineId(
+            self.pipelines
+                .insert(Pipeline { raw, layout, set_layout, bind_point: vk::PipelineBindPoint::COMPUTE, buffers }),
+        ))
+    }
+
+    unsafe fn copy_multisampled_depth(&mut self, cmd: vk::CommandBuffer, depth: TextureId, dst: BufferId, offset: u64) {
+        let id = match self.depth_msaa {
+            Some(id) => id,
+            None => {
+                let label = "MSAA depth copy";
+                let shader = Shader::from_wgsl(label, &multisample_depth_source(1)).expect(label);
+                let id = self
+                    .create_compute_pipeline(&ComputeDesc { label, shader: &shader, entry: "main" }, true)
+                    .expect(label);
+                self.depth_msaa = Some(id);
+                id
+            }
+        };
+        let p = self.pipelines.get(id.0);
+        let (raw, layout, set_layout) = (p.raw, p.layout, p.set_layout);
+        let t = self.textures.get(depth.0);
+        let (image, view, width, height) = (t.image, t.view, t.desc.width, t.desc.height);
+        let attachment = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        let sampled = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(sampled)];
+        let buffer_info =
+            [vk::DescriptorBufferInfo { buffer: self.buffers.get(dst.0).raw, offset, range: u64::from(width) * u64::from(height) * 4 }];
+        let bind = vk::PipelineBindPoint::COMPUTE;
+        unsafe {
+            self.barrier_image(cmd, image, depth_range(), attachment, sampled);
+            let set = self.buffer_set(set_layout);
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&image_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffer_info),
+            ];
+            self.device.update_descriptor_sets(&writes, &[]);
+            self.device.cmd_bind_pipeline(cmd, bind, raw);
+            self.device
+                .cmd_bind_descriptor_sets(cmd, bind, layout, 1, &[set], &[]);
+            self.device
+                .cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1);
+            self.barrier_image(cmd, image, depth_range(), sampled, attachment);
         }
     }
 }
@@ -1665,7 +1778,13 @@ impl Backend for VulkanBackend {
     fn create_texture(&mut self, desc: &TextureDesc, label: &str) -> TextureId {
         let format = self.vk_format(desc.format);
         let depth = desc.format == Format::Depth32;
-        let usage = if depth {
+        let usage = if desc.samples > 1 {
+            if depth {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED
+            } else {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+            }
+        } else if depth {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
         } else {
             let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
@@ -1684,7 +1803,7 @@ impl Backend for VulkanBackend {
                         .extent(vk::Extent3D { width: desc.width, height: desc.height, depth: 1 })
                         .mip_levels(desc.mips)
                         .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .samples(vk::SampleCountFlags::from_raw(desc.samples))
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(usage),
                     None,
@@ -1717,7 +1836,7 @@ impl Backend for VulkanBackend {
                 )
                 .expect("vkCreateImageView");
 
-            let index = if depth {
+            let index = if depth || desc.samples > 1 {
                 u32::MAX
             } else {
                 let index = self.free_tex.pop().unwrap_or_else(|| {
@@ -1740,7 +1859,9 @@ impl Backend for VulkanBackend {
             let id = self
                 .textures
                 .insert(Texture { image, view, alloc, desc: desc.clone(), layout: vk::ImageLayout::UNDEFINED, index });
-            self.uploads.push(Upload::InitTexture(id));
+            if depth || desc.samples == 1 {
+                self.uploads.push(Upload::InitTexture(id));
+            }
             TextureId(id)
         }
     }
@@ -1768,13 +1889,42 @@ impl Backend for VulkanBackend {
         }
     }
 
-    fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error> {
+    fn msaa_samples(&self, requested: u32) -> u32 {
+        if requested <= 1 {
+            return 1;
+        }
+        use vk::ImageUsageFlags as U;
+        let counts = |format, usage| unsafe {
+            self.instance
+                .get_physical_device_image_format_properties(
+                    self.pdev,
+                    format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    usage,
+                    vk::ImageCreateFlags::empty(),
+                )
+                .map_or(0, |props| props.sample_counts.as_raw())
+        };
+        let supported =
+            counts(self.vk_format(Format::Surface), U::COLOR_ATTACHMENT) & counts(DEPTH_FORMAT, U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
+        [8, 4, 2]
+            .into_iter()
+            .find(|&n| n <= requested && supported & n != 0)
+            .unwrap_or(1)
+    }
+
+    fn pipeline_variants(&mut self) -> &mut PipelineVariants {
+        &mut self.variants
+    }
+
+    fn create_graphics_pipeline(&mut self, desc: &PipelineDesc, samples: u32) -> Result<PipelineId, Error> {
         let vs = self.spirv(desc.shader, naga::ShaderStage::Vertex, desc.vertex)?;
         let fs = match desc.fragment {
             Some(f) => Some(self.spirv(desc.shader, naga::ShaderStage::Fragment, f)?),
             None => None,
         };
-        let (layout, set_layout, buffers) = self.layout_for(desc.shader)?;
+        let (layout, set_layout, buffers) = self.layout_for(desc.shader, false)?;
         let vs_name = CString::new(desc.vertex).unwrap();
         let fs_name = CString::new(desc.fragment.unwrap_or("main")).unwrap();
         let mut stages = vec![
@@ -1804,7 +1954,7 @@ impl Backend for VulkanBackend {
             .cull_mode(if desc.cull_back { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
             .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(samples));
         let depth = match desc.depth {
             Some(d) => vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
@@ -1846,9 +1996,14 @@ impl Backend for VulkanBackend {
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(if desc.color.is_some() { &attachments } else { &[] });
         let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-        // Any pass of the same formats will do for drawing with it.
+        // In a single-subpass render pass, resolve attachments do not affect compatibility.
         let load = vk::AttachmentLoadOp::LOAD;
-        let pass = self.render_pass((desc.color.map(|f| (self.vk_format(f), load)), desc.depth.map(|_| load)));
+        let pass = self.render_pass(PassKey {
+            color: desc.color.map(|f| (self.vk_format(f), load)),
+            depth: desc.depth.map(|_| load),
+            samples,
+            resolve: false,
+        });
         let info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
@@ -1880,33 +2035,13 @@ impl Backend for VulkanBackend {
     }
 
     fn create_compute(&mut self, desc: &ComputeDesc) -> Result<PipelineId, Error> {
-        let cs = self.spirv(desc.shader, naga::ShaderStage::Compute, desc.entry)?;
-        let (layout, set_layout, buffers) = self.layout_for(desc.shader)?;
-        let name = CString::new(desc.entry).unwrap();
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(cs)
-            .name(&name);
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(layout);
-        let result = unsafe {
-            self.device
-                .create_compute_pipelines(self.pipeline_cache, &[info], None)
-        };
-        unsafe { self.device.destroy_shader_module(cs, None) };
-        let raw = result.map_err(|(_, e)| Error(format!("compute pipeline {}: {e:?}", desc.label)))?[0];
-        self.cache_dirty = true;
-        Ok(PipelineId(
-            self.pipelines
-                .insert(Pipeline { raw, layout, set_layout, bind_point: vk::PipelineBindPoint::COMPUTE, buffers }),
-        ))
+        self.create_compute_pipeline(desc, false)
     }
 
     fn precompile(&mut self, desc: &ComputeDesc) {
         use std::sync::atomic::Ordering;
         let Ok(cs) = self.spirv(desc.shader, naga::ShaderStage::Compute, desc.entry) else { return };
-        let Ok((layout, set_layout, _)) = self.layout_for(desc.shader) else {
+        let Ok((layout, set_layout, _)) = self.layout_for(desc.shader, false) else {
             unsafe { self.device.destroy_shader_module(cs, None) };
             return;
         };
@@ -1943,7 +2078,7 @@ impl Backend for VulkanBackend {
         self.compiling.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
-    fn destroy_pipeline(&mut self, pipeline: PipelineId) {
+    fn destroy_pipeline_raw(&mut self, pipeline: PipelineId) {
         if let Some(p) = self.pipelines.remove(pipeline.0) {
             self.defer(Deferred::Pipeline(p.raw, p.layout, p.set_layout));
         }
@@ -2020,6 +2155,7 @@ impl Backend for VulkanBackend {
             let mut pushed: Option<(u32, u32)> = None;
             let mut compacted: Vec<u64> = Vec::new();
             let mut in_pass_targets: Vec<u32> = Vec::new();
+            let mut samples = 1;
             let (sc_image, sc_view, sc_extent) = {
                 let sc = self.swapchain.as_ref().unwrap();
                 (sc.images[image_index as usize], sc.views[image_index as usize], sc.extent)
@@ -2041,7 +2177,7 @@ impl Backend for VulkanBackend {
                     stale = false;
                 }
                 match *cmd_item {
-                    Cmd::BeginPass { color, depth } => {
+                    Cmd::BeginPass { color, depth, resolve } => {
                         compacted = self.compact_draws(cmd, &list.cmds[i + 1..]);
                         compacted.reverse();
                         // Its pipeline, buffers and immediates are not the list's: those come back.
@@ -2060,27 +2196,35 @@ impl Backend for VulkanBackend {
                             stale = true;
                         }
                         let mut extent = sc_extent;
-                        let mut color_att = None;
-                        if let Some((target, clear)) = color {
-                            let (image, view, old) = match target {
+                        samples = 1;
+                        let mut attach_color = |target, discard, in_pass_targets: &mut Vec<u32>| {
+                            let (image, view, old, format, size, count) = match target {
                                 Target::Surface => {
                                     let sc = self.swapchain.as_mut().unwrap();
                                     let old = sc.layouts[image_index as usize];
                                     sc.layouts[image_index as usize] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                                    (sc_image, sc_view, old)
+                                    (sc_image, sc_view, old, Format::Surface, sc_extent, 1)
                                 }
                                 Target::Texture(t) => {
                                     let tex = self.textures.get_mut(t.0);
-                                    extent = vk::Extent2D { width: tex.desc.width, height: tex.desc.height };
+                                    let size = vk::Extent2D { width: tex.desc.width, height: tex.desc.height };
                                     let old = tex.layout;
                                     tex.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                                    in_pass_targets.push(t.0);
-                                    (tex.image, tex.view, old)
+                                    if tex.desc.samples == 1 {
+                                        in_pass_targets.push(t.0);
+                                    }
+                                    (tex.image, tex.view, old, tex.desc.format, size, tex.desc.samples)
                                 }
                             };
-                            let old = if clear.is_some() { vk::ImageLayout::UNDEFINED } else { old };
+                            let old = if discard { vk::ImageLayout::UNDEFINED } else { old };
                             // Also when the layout stays: a pass loading what the last one wrote.
                             self.barrier_image(cmd, image, color_range(1), old, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                            (view, self.vk_format(format), old, size, count)
+                        };
+                        let color_att = color.map(|(target, clear)| {
+                            let (view, format, old, size, count) = attach_color(target, clear.is_some(), &mut in_pass_targets);
+                            extent = size;
+                            samples = count;
                             let load = if clear.is_some() {
                                 vk::AttachmentLoadOp::CLEAR
                             } else if old == vk::ImageLayout::UNDEFINED {
@@ -2088,23 +2232,35 @@ impl Backend for VulkanBackend {
                             } else {
                                 vk::AttachmentLoadOp::LOAD
                             };
-                            let format = match target {
-                                Target::Surface => self.swapchain.as_ref().unwrap().format,
-                                Target::Texture(t) => self.vk_format(self.textures.get(t.0).desc.format),
-                            };
-                            color_att = Some((view, format, load, clear.unwrap_or_default()));
-                        }
+                            (view, format, load, clear.unwrap_or_default())
+                        });
+                        let resolve_view = resolve.map(|target| attach_color(target, true, &mut in_pass_targets).0);
                         let depth_att = depth.map(|(t, clear)| {
                             let tex = self.textures.get(t.0);
                             extent = vk::Extent2D { width: tex.desc.width, height: tex.desc.height };
-                            let load = if clear.is_some() { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD };
+                            samples = tex.desc.samples;
+                            let load = if clear.is_some() {
+                                vk::AttachmentLoadOp::CLEAR
+                            } else {
+                                if samples > 1 {
+                                    let attach = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                                    self.barrier_image(cmd, tex.image, depth_range(), attach, attach);
+                                }
+                                vk::AttachmentLoadOp::LOAD
+                            };
                             (tex.view, load, clear.unwrap_or(0.0))
                         });
-                        let pass = self.render_pass((color_att.map(|c| (c.1, c.2)), depth_att.map(|d| d.1)));
+                        let pass = self.render_pass(PassKey {
+                            color: color_att.map(|c| (c.1, c.2)),
+                            depth: depth_att.map(|d| d.1),
+                            samples,
+                            resolve: resolve_view.is_some(),
+                        });
                         let views: Vec<_> = color_att
                             .map(|c| c.0)
                             .into_iter()
                             .chain(depth_att.map(|d| d.0))
+                            .chain(resolve_view)
                             .collect();
                         let framebuffer = self
                             .device
@@ -2152,6 +2308,7 @@ impl Backend for VulkanBackend {
                     }
                     Cmd::EndPass => {
                         self.device.cmd_end_render_pass(cmd);
+                        samples = 1;
                         for t in in_pass_targets.drain(..) {
                             let image = self.textures.get(t).image;
                             self.barrier_image(
@@ -2165,6 +2322,9 @@ impl Backend for VulkanBackend {
                         }
                     }
                     Cmd::SetPipeline(p) => {
+                        let p = self
+                            .pipeline_for_pass(p, samples)
+                            .expect("create multisampled pipeline");
                         let pl = self.pipelines.get(p.0);
                         self.device.cmd_bind_pipeline(cmd, pl.bind_point, pl.raw);
                         self.device
@@ -2236,6 +2396,29 @@ impl Backend for VulkanBackend {
                     Cmd::Barrier => self.memory_barrier(cmd),
                     Cmd::CopyDepthToBuffer { depth, buffer, offset } => {
                         let t = self.textures.get(depth.0);
+                        if t.desc.samples > 1 {
+                            self.copy_multisampled_depth(cmd, depth, buffer, offset);
+                            // The copy has its own compute bindings. Leave a caller's bindings
+                            // intact, just as the single-sampled transfer does.
+                            if let Some(p) = current {
+                                let pl = self.pipelines.get(p);
+                                if pl.bind_point == vk::PipelineBindPoint::COMPUTE {
+                                    self.device.cmd_bind_pipeline(cmd, pl.bind_point, pl.raw);
+                                    self.device
+                                        .cmd_bind_descriptor_sets(cmd, pl.bind_point, pl.layout, 0, &sets, &[]);
+                                    self.device.cmd_bind_descriptor_sets(
+                                        cmd,
+                                        pl.bind_point,
+                                        pl.layout,
+                                        SAMPLER_SET,
+                                        &[self.sampler_set],
+                                        &[],
+                                    );
+                                    stale = true;
+                                }
+                            }
+                            continue;
+                        }
                         let (image, width, height) = (t.image, t.desc.width, t.desc.height);
                         let raw = self.buffers.get(buffer.0).raw;
                         self.barrier_image(

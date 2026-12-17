@@ -148,6 +148,7 @@ struct Picture {
 struct AtmosphereCache {
     fill_clouds: Option<PipelineId>,
     dense_cloud_cells: bool,
+    cloud_strips: bool,
     fill_rain: Option<PipelineId>,
     rain_media: bool,
     density: Option<(BufferId, u64)>,
@@ -315,7 +316,30 @@ impl AtmosphereCache {
                 commands.pipeline(fill);
                 commands.bind(bind::sky::SCENE, scene);
                 commands.bind(bind::sky::CLOUD_CELLS_OUT, density);
-                commands.push(Cmd::Dispatch { x: brick_count, y: brick_count, z: 5 });
+                if self.cloud_strips {
+                    // The toroidal cache keeps the overlap. Cover the exposed columns first,
+                    // then just the remaining part of the exposed rows.
+                    let [dx, dz] = [0, 1].map(|i| (origin[i].abs_diff(previous[i]) / CLOUD_BRICK).min(brick_count));
+                    let mut strip = |offset: [u32; 2], x, y| {
+                        if x != 0 && y != 0 {
+                            commands.push_constants(&offset);
+                            commands.push(Cmd::Dispatch { x, y, z: 5 });
+                        }
+                    };
+                    if dx == brick_count || dz == brick_count {
+                        strip([0, 0], brick_count, brick_count);
+                    } else {
+                        let left = origin[0] < previous[0];
+                        strip([if left { 0 } else { brick_count - dx }, 0], dx, brick_count);
+                        strip(
+                            [if left { dx } else { 0 }, if origin[1] < previous[1] { 0 } else { brick_count - dz }],
+                            brick_count - dx,
+                            dz,
+                        );
+                    }
+                } else {
+                    commands.push(Cmd::Dispatch { x: brick_count, y: brick_count, z: 5 });
+                }
                 commands.push(Cmd::Barrier);
             }
             self.cache_key = Some((dim, s.ids[2], side, origin));
@@ -515,11 +539,13 @@ impl Sky {
                         .flatten()
                 };
                 let cache = if atmosphere.is_some() {
-                    let dense = optional("cache_cloud_cells", "cloud density cache");
+                    let strips = optional("cache_cloud_strips", "cloud density cache");
+                    let dense = strips.or_else(|| optional("cache_cloud_cells", "cloud density cache"));
                     let media = optional("cache_rain_media", "rain depth cache");
                     AtmosphereCache {
                         fill_clouds: dense.or_else(|| optional("cache_cloud_density", "cloud density cache")),
                         dense_cloud_cells: dense.is_some(),
+                        cloud_strips: strips.is_some(),
                         fill_rain: media.or_else(|| optional("cache_rain_depth", "rain depth cache")),
                         rain_media: media.is_some(),
                         ..Default::default()
@@ -648,7 +674,14 @@ impl Sky {
             }
             let picture = loaded.map(|img| {
                 let texture = gpu.create_texture(
-                    &TextureDesc { width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+                    &TextureDesc {
+                        samples: 1,
+                        width: img.width,
+                        height: img.height,
+                        mips: 1,
+                        format: Format::Rgba8Srgb,
+                        render_target: false,
+                    },
                     "sky picture",
                 );
                 gpu.write_texture(texture, 0, &img.rgba);

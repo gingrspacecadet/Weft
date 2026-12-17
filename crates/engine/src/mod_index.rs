@@ -1,7 +1,7 @@
 //! The mod index (Weft-Mods-Index, where each mod is built from its source) browsed from the
 //! game: what the launcher does on a computer, and all a phone has. A build fits this game when
-//! its `abi` is this engine's (`modloader::ABI_VERSION`); installing puts its zip, checked against
-//! the SHA-256 the index wrote down, into the player's `mods` with what it needs. A build marked
+//! its `abi` is this engine's (`modloader::ABI_VERSION`). Catalog installs unpack into the
+//! player's `mods` after checking the archive's SHA-256. A build marked
 //! verified had its source read by a maintainer; the others show only when asked for.
 
 use std::path::{Path, PathBuf};
@@ -248,7 +248,34 @@ fn sha256_of(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The mods in `dir` as zips, with each one's SHA-256.
+const RECEIPT: &str = ".weft-sha256";
+
+fn library_name(id: &str) -> String {
+    let file = libloading::library_filename(id)
+        .to_string_lossy()
+        .into_owned();
+    if cfg!(target_os = "android") { format!("android/{file}") } else { file }
+}
+
+fn installed_hash(dir: &Path) -> Option<String> {
+    let receipt = dir.join(RECEIPT);
+    if dir.is_symlink() || receipt.is_symlink() || !receipt.is_file() {
+        return None;
+    }
+    let stamp = std::fs::read_to_string(receipt).ok()?;
+    let (archive, hash) = stamp.split_once(' ')?;
+    let library = dir.join(library_name(dir.file_name()?.to_str()?));
+    if library.is_symlink() || !library.is_file() {
+        return None;
+    }
+    (sha256_of(&std::fs::read(library).ok()?) == hash).then(|| archive.to_owned())
+}
+
+pub(super) fn managed(dir: &Path) -> bool {
+    installed_hash(dir).is_some()
+}
+
+/// Catalog installs and manually supplied archives. Leave development folders alone.
 pub fn installed(dir: &Path) -> Vec<(String, String)> {
     if fake::on() {
         fake::seed();
@@ -258,9 +285,17 @@ pub fn installed(dir: &Path) -> Vec<(String, String)> {
     entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")))
         .filter_map(|p| {
-            let id = p.file_stem()?.to_string_lossy().into_owned();
+            if p.is_dir() {
+                return Some((p.file_name()?.to_str()?.to_owned(), installed_hash(&p)?));
+            }
+            if !p.extension()?.eq_ignore_ascii_case("zip") {
+                return None;
+            }
+            let id = p.file_stem()?.to_str()?.to_owned();
+            if dir.join(&id).is_dir() {
+                return None;
+            }
             Some((id, sha256_of(&std::fs::read(&p).ok()?)))
         })
         .collect()
@@ -350,11 +385,54 @@ pub fn install(plan: Vec<IndexMod>, dir: PathBuf) {
                     return Err(format!("{} came different from what the index built", m.name));
                 }
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let to = dir.join(format!("{}.zip", m.id));
-                let part = to.with_extension("part");
-                std::fs::write(&part, &bytes)
-                    .and_then(|_| std::fs::rename(&part, &to))
-                    .map_err(|e| e.to_string())?;
+                let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+                let path = library_name(&m.id);
+                let file = archive
+                    .by_name(&path)
+                    .map_err(|_| format!("{} has no {path} for {}", m.name, std::env::consts::OS))?;
+                crate::modloader::check_arch(file)?;
+                let dest = dir.join(&m.id);
+                if dest.exists() && !managed(&dest) {
+                    return Err(format!("{} is a local mod", m.id));
+                }
+                let old = if dest.exists() { dest.clone() } else { dir.join(format!("{}.zip", m.id)) };
+                if old.is_symlink() || (old != dest && old.exists() && !old.is_file()) {
+                    return Err(format!("cannot replace {}", old.display()));
+                }
+                let temp = dir.join(format!(".{}.{}.install", m.id, std::process::id()));
+                std::fs::create_dir(&temp).map_err(|e| e.to_string())?;
+                let next = temp.join("next");
+                let backup = temp.join("previous");
+                let mut publish = || -> Result<(), String> {
+                    archive.extract(&next).map_err(|e| e.to_string())?;
+                    let library = next.join(&path);
+                    if library.is_symlink() || !library.is_file() {
+                        return Err(format!("missing {path}"));
+                    }
+                    let hash = sha256_of(&std::fs::read(library).map_err(|e| e.to_string())?);
+                    let stamp = format!("{} {hash}", b.sha256);
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(next.join(RECEIPT))
+                        .and_then(|mut f| std::io::Write::write_all(&mut f, stamp.as_bytes()))
+                        .map_err(|e| e.to_string())?;
+                    if old.exists() {
+                        std::fs::rename(&old, &backup).map_err(|e| e.to_string())?;
+                    }
+                    if let Err(e) = std::fs::rename(&next, &dest) {
+                        if backup.exists() {
+                            std::fs::rename(&backup, &old).map_err(|e| e.to_string())?;
+                        }
+                        return Err(e.to_string());
+                    }
+                    Ok(())
+                };
+                let result = publish();
+                if result.is_ok() || !backup.exists() {
+                    let _ = std::fs::remove_dir_all(&temp);
+                }
+                result?;
                 changed = true;
             }
             Ok::<_, String>(())
@@ -378,7 +456,12 @@ pub fn remove(id: &str, dir: &Path) {
         update(|_| {});
         return;
     }
-    if valid_id(id) && std::fs::remove_file(dir.join(format!("{id}.zip"))).is_ok() {
+    if !valid_id(id) {
+        return;
+    }
+    let path = dir.join(id);
+    let removed = if managed(&path) { std::fs::remove_dir_all(path) } else { std::fs::remove_file(dir.join(format!("{id}.zip"))) };
+    if removed.is_ok() {
         CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
         update(|_| {});
     }

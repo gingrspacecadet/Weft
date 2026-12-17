@@ -38,7 +38,7 @@ impl Server {
             .storage
             .as_ref()
             .and_then(|s| load_player(c, &s.lock(), &key, |dim| self.dims[dim as usize].time));
-        let spawn = || (c.spawn_dim, self.dims[c.spawn_dim as usize].spawn_point(c));
+        let spawn = || (c.spawn_dim, self.dims[c.spawn_dim as usize].player_spawn(c, pi as u64));
         let mut data = saved.unwrap_or_else(|| {
             let (dim, pos) = spawn();
             let mut entity = Entity::new(0, c.game.player_kind, pos, -1.0);

@@ -912,6 +912,10 @@ pub async fn zombie_chases(t: T) -> R {
         .await?;
     t.fill(add(f, [4, 0, 5]), add(f, [4, 1, 5]), "air").await?;
     let id = spawn(&t, "zombie", add(f, [8, 0, 0])).await?;
+    t.secs(0.6).await?;
+    t.check_eq(t.op(&format!("brain {id} core:chase")).await?, "idle".to_owned(), "the wall blocks sight");
+    // An eye-level window reveals the player, but the zombie still needs the doorway.
+    t.fill(add(f, [4, 1, -6]), add(f, [4, 1, 6]), "air").await?;
     t.secs(10.0).await?;
     let z = pos_of(&t, &format!("{id}")).await?;
     let health: f32 = t.op("health").await?.parse().unwrap_or(20.0);
@@ -950,12 +954,18 @@ pub async fn zombie_chases(t: T) -> R {
         "1".to_owned(),
         "started the narrow path",
     );
-    t.until("the pig crosses the wall through the partial blocks", Duration::from_secs(8), |t| {
-        t.c()
-            .entity(pig)
-            .is_some_and(|e| e.pos.z > f64::from(wall + 1))
-    })
-    .await?;
+    let crossed = t
+        .until("the pig crosses the wall through the partial blocks", Duration::from_secs(8), |t| {
+            t.c()
+                .entity(pig)
+                .is_some_and(|e| e.pos.z > f64::from(wall + 1))
+        })
+        .await;
+    if let Err(e) = crossed {
+        let actual = pos_of(&t, &pig.to_string()).await?;
+        let client = t.c().entity(pig).map(|p| p.pos);
+        return Err(format!("{e}: wall at {x} {y} {wall}, pig {actual:?}, client {client:?}, player {:?}", t.state().pos));
+    }
     Ok(())
 }
 

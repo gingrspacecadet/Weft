@@ -62,7 +62,7 @@ example: `method = compact`
 ### tiles
 Which textures the method uses, in order.
 
-A name is a file in the folder (a full `namespace:path` also works).\
+A name is a file in the folder. Use a full texture path such as `tiles = mymod:block/grass_connection_overlay/0-4` to share tiles across folders.\
 `a-b` at the end of a name expands to numbers: `0-4` is `0 1 2 3 4`.
 
 examples:\
@@ -108,6 +108,14 @@ values: `all` (default), `top`, `bottom`, `sides`, `north`, `south`, `east`, `we
 example: `faces = sides`
 
 ---
+
+### ignore_corners
+
+Set `ignore_corners = true` on a 47-tile rule to connect the corner whenever its two sides connect. Diagonal neighbors alone cannot add an overlay.
+
+### tint
+
+Set `tint = grass` to give this layer the biome grass color, `tint = mymod:leaves` for a registered tint, or `tint = none` to turn tinting off. Omit the setting to inherit the original tint.
 
 ### inner_seams
 If the neighbor's face is covered by another opaque block, that neighbor doesn't connect.\

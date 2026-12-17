@@ -21,6 +21,7 @@ pub fn leaves(block: BlockBuilder<'_>) -> BlockBuilder<'_> {
 
 pub fn support(block: BlockBuilder<'_>) -> BlockBuilder<'_> {
     block.tag(SUPPORT.name()).on_break(|w, change| {
+        fell(w, change);
         walk(w, change.pos, |pos, _| {
             if w.prop(pos, "persistent") == Some("false") {
                 schedule(w, pos);
@@ -28,6 +29,66 @@ pub fn support(block: BlockBuilder<'_>) -> BlockBuilder<'_> {
             false
         });
     })
+}
+
+static AXE: Tag = Tag::named("tools/axe");
+
+fn fell(w: &World, cut: &BlockChange) {
+    if cut.player == 0
+        || (cut.item != 0 && !AXE.on_item(cut.item))
+        || w.frame().is_some()
+        || state_prop(cut.state, "placed") != Some("false")
+        || state_prop(cut.state, "axis") != Some("y")
+        || w.key(cut.player, &keys::SNEAK).held != 0
+    {
+        return;
+    }
+    let Some(player) = w.entity(cut.player) else { return };
+    let mut top = cut.pos.above();
+    while w.block_loaded(top) == Some(cut.state) {
+        if top.y - cut.pos.y > 32 || w.parts(top).len() != 1 {
+            return;
+        }
+        top = top.above();
+    }
+    if top == cut.pos.above()
+        || !w
+            .block_loaded(top)
+            .is_some_and(|s| LEAVES.on_block(s) && state_prop(s, "persistent") == Some("false"))
+    {
+        return;
+    }
+    let away = cut.pos.center() - player.pos;
+    let (axis, dx, dz) = if away.x.abs() > away.z.abs() { ("x", away.x.signum() as i32, 0) } else { ("z", 0, away.z.signum() as i32) };
+    let length = top.y - cut.pos.y - 1;
+    // Keep the swing clear of builds and unloaded cells. Natural foliage can decay in place.
+    for i in 1..=length {
+        for j in 1..=length {
+            let Some(s) = w.block_loaded(cut.pos.offset(i * dx, j, i * dz)) else { return };
+            if s != 0 && !(LEAVES.on_block(s) && state_prop(s, "persistent") == Some("false") && j > 1) {
+                return;
+            }
+        }
+    }
+    // Tip together, then let the falling blocks land independently on uneven ground.
+    for height in 1..=length {
+        let pos = cut.pos.offset(0, height, 0);
+        let id = w.fall_block(pos);
+        if id == 0 {
+            break;
+        }
+        if let Some(body) = w.in_space(id) {
+            body.prop_set(BlockPos::ZERO, "axis", axis);
+        }
+        let to = cut.pos.offset(height * dx, 1, height * dz);
+        w.body_move_to(id, block_floor(to), 6 + length as u32);
+        for dir in Dir::ALL {
+            let at = pos + dir.offset();
+            if w.prop(at, "persistent") == Some("false") {
+                schedule(w, at);
+            }
+        }
+    }
 }
 
 fn schedule(w: &World, p: BlockPos) {

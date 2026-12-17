@@ -214,6 +214,11 @@ impl Dim {
             .map(|p| p.0)
     }
 
+    pub fn capture_size(lo: IVec3, hi: IVec3) -> Option<IVec3> {
+        let size = (hi.as_i64vec3() - lo.as_i64vec3()) + glam::I64Vec3::ONE;
+        (size.min_element() > 0 && size.x.saturating_mul(size.y).saturating_mul(size.z) <= 1 << 22).then(|| size.as_ivec3())
+    }
+
     /// The box `lo..=hi` as a template's parts: every block, what block entities hold and the
     /// entities in it but players; `None` if part of it isn't here.
     pub fn capture(&self, space_id: u64, c: &'static Content, lo: IVec3, hi: IVec3) -> Option<crate::template::Parts> {

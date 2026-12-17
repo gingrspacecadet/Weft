@@ -67,6 +67,28 @@ pub struct DiscoveredMod {
     source: PathBuf,
 }
 
+/// ELF uses the same library name on all architectures. Check before installing or opening it.
+pub(crate) fn check_arch(mut reader: impl std::io::Read) -> Result<(), String> {
+    let mut header = [0u8; 20];
+    if reader.read_exact(&mut header).is_err() || !header.starts_with(b"\x7fELF") {
+        return Ok(());
+    }
+    let machine = if header[5] == 2 { u16::from_be_bytes([header[18], header[19]]) } else { u16::from_le_bytes([header[18], header[19]]) };
+    let target = match machine {
+        3 => "x86",
+        40 => "arm",
+        62 => "x86_64",
+        183 => "aarch64",
+        243 if header[4] == 2 => "riscv64",
+        _ => return Ok(()),
+    };
+    let host = std::env::consts::ARCH;
+    if target != host {
+        return Err(format!("mod built for {target}, game runs on {host}"));
+    }
+    Ok(())
+}
+
 pub fn discover(mod_dirs: &[PathBuf], cache: &Path) -> Vec<DiscoveredMod> {
     let exe_dir = crate::paths::libraries();
     let mut found = Vec::new();
@@ -75,6 +97,12 @@ pub fn discover(mod_dirs: &[PathBuf], cache: &Path) -> Vec<DiscoveredMod> {
         let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         entries.sort();
         for path in entries {
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
+                continue;
+            }
             let zipped = path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
@@ -213,47 +241,9 @@ pub fn pack(dir: &Path, out: &Path) -> Result<PathBuf, String> {
             .replace('\\', "/");
         add(rel, f)?;
     }
-    zip.set_comment(fingerprint(dir, &name));
     zip.finish().map_err(|e| e.to_string())?;
     Ok(path)
 }
-
-/// What a mod folder packs, as a text the archive keeps (its comment): every file's path, size
-/// and time. A file added, taken away or renamed changes it, also one copied in with an older
-/// time than the archive's.
-fn fingerprint(dir: &Path, name: &str) -> String {
-    let mut files = Vec::new();
-    collect(&dir.join("assets"), &mut files);
-    files.extend(libraries(dir, name).into_iter().map(|l| l.1));
-    files.sort();
-    // The std hasher may change with the compiler: then everything is packed again once.
-    let mut h = std::hash::DefaultHasher::new();
-    for f in &files {
-        let meta = std::fs::metadata(f).ok();
-        std::hash::Hash::hash(&(f, meta.as_ref().map(|m| m.len()), meta.and_then(|m| m.modified().ok())), &mut h);
-    }
-    format!("weft {:016x}", std::hash::Hasher::finish(&h))
-}
-
-/// `pack`, unless `<out>/<name>.zip` was packed from the folder as it is (`fingerprint`).
-/// Returns the archive and whether it was written.
-pub fn pack_if_stale(dir: &Path, out: &Path) -> Result<(PathBuf, bool), String> {
-    let name = dir
-        .file_name()
-        .ok_or("not a mod folder")?
-        .to_string_lossy()
-        .into_owned();
-    let zip = out.join(format!("{name}.zip"));
-    let packed = std::fs::File::open(&zip)
-        .ok()
-        .and_then(|f| zip::ZipArchive::new(f).ok())
-        .map(|a| a.comment().to_vec());
-    if packed.is_some_and(|c| c == fingerprint(dir, &name).as_bytes()) {
-        return Ok((zip, false));
-    }
-    pack(dir, out).map(|p| (p, true))
-}
-
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -469,6 +459,13 @@ pub fn load(
             });
         };
         // Windows locks loaded libraries; loading a copy keeps the original rebuildable.
+        if let Err(e) = std::fs::File::open(&lib_path)
+            .map_err(|e| e.to_string())
+            .and_then(check_arch)
+        {
+            rejected(e, &mut off, &mut errors);
+            continue;
+        }
         let copy = shadow.join(format!("{}-{}", std::process::id(), lib_path.file_name().unwrap().to_string_lossy()));
         let load_from = if cfg!(windows) && std::fs::copy(&lib_path, &copy).is_ok() { copy } else { lib_path.clone() };
         let lib = match unsafe { libloading::Library::new(&load_from) } {

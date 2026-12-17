@@ -12,6 +12,8 @@ and `mods/testmod/assets/lang/en_us.lang` (`item.testmod.rune.tooltip`, with eff
 ## Quick links
 [rich text](#rich-text) | [effects](#effects) | [conditions](#conditions) | [icons and meters](#icons-and-meters) | [item tooltips](#item-tooltips) | [lines by tag](#lines-by-tag) | [other tooltips](#other-tooltips) | [adding from outside](#adding-from-outside) | [look](#look) | [limits](#limits)
 
+Check `client.has_translation(key)` or `tooltip.has_translation(key)` before using an optional message. Both check the current language and the English fallback without logging a missing key.
+
 ## Rich text
 Tags in the translation color the text, show keys and icons, hide parts or animate them.\
 They work in any translation, not only in tooltips:

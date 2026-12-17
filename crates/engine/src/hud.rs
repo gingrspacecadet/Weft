@@ -1465,6 +1465,10 @@ impl Tooltip<'_> {
     }
 }
 
+pub unsafe extern "C" fn tooltip_has_translation(ctx: *mut weft_abi::TooltipCtx, key: weft_abi::Str) -> u32 {
+    u32::from(unsafe { (&*ctx.cast::<Tooltip<'_>>()).lang.has(key.as_str()) })
+}
+
 pub unsafe extern "C" fn tooltip_translate(
     tooltip: *mut weft_abi::TooltipCtx,
     key: weft_abi::Str,

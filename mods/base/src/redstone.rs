@@ -51,17 +51,6 @@ pub fn register(r: &mut Registry) {
         .tag("dye_source/red")
         .tab(&crate::tabs::REDSTONE);
 
-    r.block(&REDSTONE_ORE)
-        .sound_group("stone")
-        .hardness(3.0)
-        .mined_by("pickaxe", tool_tier::IRON)
-        .drops("redstone", 4)
-        .tag("ores")
-        .tag("ores/redstone")
-        .texture("limestone")
-        .layer("redstone_ore")
-        .tab(&crate::tabs::NATURAL);
-
     r.block(&REDSTONE_BLOCK)
         .signal_constant()
         .sound_group("stone")

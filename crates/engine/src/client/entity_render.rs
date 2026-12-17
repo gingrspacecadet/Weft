@@ -90,6 +90,7 @@ enum Carrying {
     },
     /// A model on one of its bones.
     On {
+        hidden: &'static str,
         model: u32,
         bone: usize,
     },
@@ -564,7 +565,7 @@ impl EntityRenderer {
     pub fn set_skin(&mut self, gpu: &mut dyn Backend, entity: u64, skin: &crate::net::Skin) {
         let Some(img) = crate::assets::decode_png(&skin.png) else { return };
         let t = gpu.create_texture(
-            &TextureDesc { width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+            &TextureDesc { samples: 1, width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
             "player skin",
         );
         gpu.write_texture(t, 0, &img.rgba);
@@ -593,7 +594,7 @@ impl EntityRenderer {
             }
         };
         let tex = gpu.create_texture(
-            &TextureDesc { width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+            &TextureDesc { samples: 1, width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
             "avatar",
         );
         gpu.write_texture(tex, 0, &img.rgba);
@@ -604,7 +605,7 @@ impl EntityRenderer {
             .map(|g| {
                 let mask = crate::assets::glow_mask(&g.rgba);
                 let t = gpu.create_texture(
-                    &TextureDesc { width: g.width, height: g.height, mips: 1, format: Format::R8Unorm, render_target: false },
+                    &TextureDesc { samples: 1, width: g.width, height: g.height, mips: 1, format: Format::R8Unorm, render_target: false },
                     "avatar glow",
                 );
                 gpu.write_texture(t, 0, &mask);
@@ -726,7 +727,8 @@ impl EntityRenderer {
                         &clips,
                         &Play { drive: Drive::Progress, progress, ..Play::default() },
                     );
-                    self.models.pose_only(kind, Mat4::IDENTITY, playing.all())
+                    self.models
+                        .pose_only(kind, Mat4::IDENTITY, playing.all(), "")
                 };
                 let (first, last) = (pose(0.0), pose(1.0));
                 self.block_models
@@ -1023,7 +1025,14 @@ impl EntityRenderer {
             .and_then(|b| decode_png(&b))
             .map(|img| {
                 let t = gpu.create_texture(
-                    &TextureDesc { width: img.width, height: img.height, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+                    &TextureDesc {
+                        samples: 1,
+                        width: img.width,
+                        height: img.height,
+                        mips: 1,
+                        format: Format::Rgba8Srgb,
+                        render_target: false,
+                    },
                     name,
                 );
                 gpu.write_texture(t, 0, &img.rgba);
@@ -1034,7 +1043,7 @@ impl EntityRenderer {
         }
         if let Some(mask) = crate::assets::emission_mask(assets, name) {
             let t = gpu.create_texture(
-                &TextureDesc { width: mask.width, height: mask.height, mips: 1, format: Format::R8Unorm, render_target: false },
+                &TextureDesc { samples: 1, width: mask.width, height: mask.height, mips: 1, format: Format::R8Unorm, render_target: false },
                 name,
             );
             gpu.write_texture(t, 0, &mask.rgba);
@@ -1186,7 +1195,7 @@ impl EntityRenderer {
             .last()
             .is_none_or(|s| s.used == ICON_CELLS * ICON_CELLS)
         {
-            let desc = |format| TextureDesc { width: side, height: side, mips: 1, format, render_target: true };
+            let desc = |format| TextureDesc { samples: 1, width: side, height: side, mips: 1, format, render_target: true };
             let color = gpu.create_texture(&desc(Format::Rgba8Srgb), "item pictures");
             let depth = gpu.create_texture(&desc(Format::Depth32), "item pictures depth");
             self.icon_sheets
@@ -1229,11 +1238,15 @@ impl EntityRenderer {
             let mut clips = Clips::default();
             m.play(&mut clips, m.act(Act::Idle), &Play { looping: true, ..Play::default() });
             m.play(&mut clips, m.action(0, "gui"), &Play::default());
-            let bones = self.models.pose_only(kind, turn, clips.all());
+            let hidden = crate::stack::look(stack).hidden_bones;
+            let bones = self.models.pose_only(kind, turn, clips.all(), hidden);
             let Some(m) = self.models.kinds.get(kind as usize) else { continue };
             // However it is shaped and turned, it fills the slot.
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
             for (p, at) in m.parts.iter().zip(&bones) {
+                if *at == Mat4::ZERO {
+                    continue;
+                }
                 crate::model::part_points(p, |v| {
                     let v = at.transform_point3(v);
                     lo = lo.min(v);
@@ -1251,7 +1264,7 @@ impl EntityRenderer {
                 * Mat4::from_scale(Vec3::splat(0.92 / across))
                 * Mat4::from_translation(-(lo + hi) / 2.0)
                 * turn;
-            let first = self.models.pose_clips(kind, root, clips.all());
+            let first = self.models.pose_clips(kind, root, clips.all(), hidden);
             self.models.queue(kind, first, [layer]);
             let f = 1.0 / ICON_CELLS as f32;
             let icon = (index, [col as f32 * f, row as f32 * f, (col + 1) as f32 * f, (row + 1) as f32 * f]);
@@ -1263,7 +1276,7 @@ impl EntityRenderer {
             s.used = used;
         }
         let keep = if new_sheet { Some([0.0; 4]) } else { None };
-        list.push(Cmd::BeginPass { color: Some((Target::Texture(color), keep)), depth: Some((depth, Some(0.0))) });
+        list.push(Cmd::BeginPass { resolve: None, color: Some((Target::Texture(color), keep)), depth: Some((depth, Some(0.0))) });
         let vb = self.icon_views[frame.slot];
         self.models
             .draw(gpu, list, frame, super::models::Batch::Icon, self.preview_pipe, vb, None);
@@ -1307,7 +1320,7 @@ impl EntityRenderer {
                 gpu.destroy_texture(col);
                 gpu.destroy_texture(dep);
             }
-            let desc = |format| TextureDesc { width: size[0], height: size[1], mips: 1, format, render_target: true };
+            let desc = |format| TextureDesc { samples: 1, width: size[0], height: size[1], mips: 1, format, render_target: true };
             let col = gpu.create_texture(&desc(Format::Rgba8Srgb), "preview color");
             let dep = gpu.create_texture(&desc(Format::Depth32), "preview depth");
             self.preview_target = Some((col, dep, size, gpu.texture_index(col)));
@@ -1362,7 +1375,7 @@ impl EntityRenderer {
             "preview boxes",
         );
         gpu.mapped(buffer)[..faces.len() * size_of::<GpuBox>()].copy_from_slice(bytemuck::cast_slice(&faces));
-        list.push(Cmd::BeginPass { color: Some((Target::Texture(col), Some([0.0; 4]))), depth: Some((dep, Some(0.0))) });
+        list.push(Cmd::BeginPass { resolve: None, color: Some((Target::Texture(col), Some([0.0; 4]))), depth: Some((dep, Some(0.0))) });
         if !faces.is_empty() {
             list.pipeline(if translucent { self.translucent_preview_pipe } else { self.box_preview_pipe });
             list.bind(crate::gpu_layout::bind::entity::BOXES, buffer);
@@ -1419,10 +1432,10 @@ impl EntityRenderer {
         let first = self
             .models
             .add_clips(kind, root, (pitch, 0.0), clips.all(), layers.0[..layers.1].iter().copied());
-        let mut on: Vec<(u32, usize)> = Vec::new();
+        let mut on = Vec::new();
         self.models
-            .carried_by(kind, worn, |model, bone| on.push((model, bone)));
-        for (model, bone) in on {
+            .carried_by(kind, worn, |model, bone, hidden| on.push((model, bone, hidden)));
+        for (model, bone, hidden) in on {
             let Some(layer) = self.model_layer(model, FULL_LIGHT, (0, 0.0)) else { continue };
             let at = self.models.bone(first as usize + bone);
             let clips = self
@@ -1430,7 +1443,7 @@ impl EntityRenderer {
                 .kinds
                 .get(model as usize)
                 .map_or(Clips::default(), |m| idle(m, clock));
-            let bones = self.models.pose_clips(model, at, clips.all());
+            let bones = self.models.pose_clips(model, at, clips.all(), hidden);
             self.models.queue(model, bones, [layer]);
         }
         let vb = self.preview[frame.slot];
@@ -1443,7 +1456,7 @@ impl EntityRenderer {
             ..Default::default()
         };
         gpu.mapped(vb)[..size_of::<Scene>()].copy_from_slice(bytemuck::bytes_of(&v));
-        list.push(Cmd::BeginPass { color: Some((Target::Texture(col), Some([0.0; 4]))), depth: Some((dep, Some(0.0))) });
+        list.push(Cmd::BeginPass { resolve: None, color: Some((Target::Texture(col), Some([0.0; 4]))), depth: Some((dep, Some(0.0))) });
         self.models
             .draw(gpu, list, frame, super::models::Batch::Preview, self.preview_pipe, vb, None);
         list.push(Cmd::EndPass);
@@ -1665,6 +1678,7 @@ impl EntityRenderer {
                         posed.len(),
                         in_view && hand.is_none(),
                         Posed {
+                            hidden_bones: "",
                             id,
                             kind,
                             lod: PoseLod::Direct,
@@ -1711,7 +1725,18 @@ impl EntityRenderer {
             }
             let from = self.models.clips.len() as u32;
             self.models.clips.extend_from_slice(clips.all());
-            posed.push(Posed { id, kind, lod, root, pitch, head_yaw, clips: (from, self.models.clips.len() as u32), layers, layer_count });
+            posed.push(Posed {
+                id,
+                kind,
+                hidden_bones: "",
+                lod,
+                root,
+                pitch,
+                head_yaw,
+                clips: (from, self.models.clips.len() as u32),
+                layers,
+                layer_count,
+            });
             let carry = |what| Carry { holder: posed.len() - 1, what, lit, biome: here, age: e.age, id };
             if !sleeping {
                 for (stack, off) in [(e.held, false), (e.off_held, true)] {
@@ -1728,12 +1753,13 @@ impl EntityRenderer {
                     .kinds
                     .get(kind as usize)
                     .map_or(&[][..], |m| m.parts.as_slice());
-                self.models.carried_by(kind, &e.worn, |model, bone| {
-                    let on_head = matches!(parts[bone].role, role::HEAD | role::ON_HEAD);
-                    if !(own_view && on_head) {
-                        carried.push(carry(Carrying::On { model, bone }));
-                    }
-                });
+                self.models
+                    .carried_by(kind, &e.worn, |model, bone, hidden| {
+                        let on_head = matches!(parts[bone].role, role::HEAD | role::ON_HEAD);
+                        if !(own_view && on_head) {
+                            carried.push(carry(Carrying::On { model, bone, hidden }));
+                        }
+                    });
             }
         }
         let vb = scene_buf;
@@ -1752,9 +1778,10 @@ impl EntityRenderer {
             if let Some(e) = me {
                 let lit = shade(e.pos + DVec3::Y * 0.5);
                 let biome = biome(e.pos.floor().as_ivec3());
-                self.models.carried_by(shadow.kind, &e.worn, |model, bone| {
-                    carried.push(Carry { holder, what: Carrying::On { model, bone }, lit, biome, age: e.age, id: shadow.id });
-                });
+                self.models
+                    .carried_by(shadow.kind, &e.worn, |model, bone, hidden| {
+                        carried.push(Carry { holder, what: Carrying::On { model, bone, hidden }, lit, biome, age: e.age, id: shadow.id });
+                    });
             }
             firsts.push(self.models.bones_so_far());
             self.models
@@ -1931,6 +1958,7 @@ impl EntityRenderer {
             let mut layers = [Instance::default(); MAX_LAYERS];
             layers[0] = layer;
             posed.push(Posed {
+                hidden_bones: crate::stack::look(e.item).hidden_bones,
                 id,
                 kind,
                 lod: PoseLod::Direct,
@@ -2270,7 +2298,7 @@ impl EntityRenderer {
                 .map(|m| m.parts.as_slice())
                 .unwrap_or_default();
             let own = own_holder == Some(holder);
-            let (model, root, off, slot) = match what {
+            let (model, root, off, slot, hidden) = match what {
                 Carrying::Embedded { stack } => {
                     for (model, first, layer) in self.embedded_models(stack, posed[holder].kind, at, lit) {
                         self.models
@@ -2278,7 +2306,7 @@ impl EntityRenderer {
                     }
                     continue;
                 }
-                Carrying::On { model, bone } => (Some(model), self.models.bone(at + bone), false, model + 2),
+                Carrying::On { model, bone, hidden } => (Some(model), self.models.bone(at + bone), false, model + 2, hidden),
                 Carrying::Held { stack, model, off } => {
                     let item = stack.item;
                     let side = if off { role::ARM_LEFT } else { role::ARM_RIGHT };
@@ -2310,7 +2338,7 @@ impl EntityRenderer {
                         }
                         continue;
                     }
-                    (model, palm(arm) * Mat4::from_scale(Vec3::splat(1.0 / 16.0)), off, off as u32)
+                    (model, palm(arm) * Mat4::from_scale(Vec3::splat(1.0 / 16.0)), off, off as u32, crate::stack::look(stack).hidden_bones)
                 }
             };
             // A model: posed by the holder's clips of the same names, then whatever moves by itself.
@@ -2319,7 +2347,7 @@ impl EntityRenderer {
             let clips = self
                 .models
                 .clips_along(kind, posed[holder].kind, &self.models.clips[from as usize..to as usize], age, off);
-            let bones = self.models.pose_clips(kind, root, clips.all());
+            let bones = self.models.pose_clips(kind, root, clips.all(), hidden);
             if !shadow_only {
                 self.models.located_at(id, kind, bones as usize);
                 self.models
@@ -2356,7 +2384,7 @@ impl EntityRenderer {
                 .position(|p| p.name == projectile.bone)
                 .unwrap_or(0);
             let Some(root) = embedded_root(&projectile, self.models.bone(bones + bone)) else { continue };
-            let first = self.models.pose_clips(model, root, &[]);
+            let first = self.models.pose_clips(model, root, &[], "");
             let (layers, count) = self.layers(model, 0, &[], lit, (0, 0.0));
             if count > 0 {
                 out.push((model, first, layers[0]));

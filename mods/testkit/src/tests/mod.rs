@@ -99,6 +99,7 @@ pub fn all() -> Vec<TestDef> {
         gameplay::burning,
         gameplay::entity_fields,
         gameplay::fall_damage,
+        gameplay::seat_use,
         gameplay::explosions_and_water,
         gameplay::sneak_edge,
         gameplay::movement_attributes,

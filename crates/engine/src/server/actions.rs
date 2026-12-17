@@ -117,7 +117,7 @@ impl Server {
             .and_then(|i| i.block)
             .filter(|_| !held.is_empty() && !no_place)
         else {
-            return self.use_in_hand(c, pi, slot, frame, Some((pos, face)));
+            return !c.item_has(held.item, c.ids.use_first) && self.use_in_hand(c, pi, slot, frame, Some((pos, face)));
         };
         let placed = r.with_space(c, frame, |d, space_id, o| {
             let look = o
@@ -137,7 +137,7 @@ impl Server {
         });
         // Where it can't be placed, it is used like any item (a seed's own use, a bucket of it).
         if !matches!(placed, Some(Some(()))) {
-            return self.use_in_hand(c, pi, slot, frame, Some((pos, face)));
+            return !c.item_has(held.item, c.ids.use_first) && self.use_in_hand(c, pi, slot, frame, Some((pos, face)));
         }
         if !creative {
             r.entities
@@ -430,6 +430,7 @@ impl Server {
             }
 
             ToServer::Use { pos, part, face, look, hit, sneak, by_face, frame, placed, .. } => {
+                let hands = self.hands(c, pi);
                 let Some((r, entity)) = self.region(pi) else { return };
                 // What the client shows there is set right at the end of the tick, placed or not.
                 if let Some(p) = placed.filter(|_| r.has_space(frame)) {
@@ -462,6 +463,15 @@ impl Server {
                         return None;
                     }
                     let (owner, part) = part.owner(pos);
+                    for &slot in &hands {
+                        let held = d.entities.inventory_slot(entity, slot);
+                        if !held.is_empty()
+                            && c.item_has(held.item, c.ids.use_first)
+                            && d.use_in_hand(space_id, c, entity, slot, Some((owner, face)), false)
+                        {
+                            return None;
+                        }
+                    }
                     Some(d.as_placed(space_id, owner, part, |d| d.player_use(space_id, c, owner, part.state, face, entity, sneak)))
                 });
                 match used {
@@ -473,7 +483,7 @@ impl Server {
                             .send(ToClient::Swing { used_item: false, off_hand: false });
                     }
                     Some(Some(false)) => {
-                        for slot in self.hands(c, pi) {
+                        for slot in hands {
                             if self.place_or_use(c, pi, slot, frame, pos, part, face, look, hit, by_face) {
                                 break;
                             }
@@ -701,7 +711,7 @@ impl Server {
                         e.fall = 0.0;
                     }
                 }
-                let spawn = self.dims[c.spawn_dim as usize].spawn_point(c);
+                let spawn = self.dims[c.spawn_dim as usize].player_spawn(c, pi as u64);
                 self.change_dim(c, pi, c.spawn_dim, spawn);
                 if let Some((r, entity)) = self.region(pi) {
                     // A death ends every effect, as vanilla's.
@@ -876,7 +886,20 @@ pub(super) fn wear(c: &Content, d: &mut Dim, player: u64, slot: u32, amount: u32
     if stack.is_empty() {
         return;
     }
-    let next = crate::stack::worn(c, stack, amount);
+    let mut next = crate::stack::worn(c, stack, amount);
+    if next.is_empty() && d.entities.get(player).is_some_and(|e| e.player) {
+        let layout = &c.game.player_layout;
+        if let Some((from, spare)) = layout
+            .main()
+            .chain(0..layout.hotbar)
+            .filter(|&s| s != slot)
+            .map(|s| (s, d.entities.inventory_slot(player, s)))
+            .find(|(_, s)| !s.is_empty() && s.item == stack.item && c.durability(s) > crate::stack::damage(s))
+        {
+            d.entities.set_slot(player, from, ItemStack::EMPTY);
+            next = spare;
+        }
+    }
     if next != stack {
         d.entities.set_slot(player, slot, next);
     }
@@ -911,6 +934,13 @@ impl Dim {
         }
         // An item that takes time starts here, and comes back through this when it is done.
         let ticks = crate::content::use_ticks(c, &held);
+        let start = |d: &mut Self| {
+            if let Some(e) = d.entities.get_mut(entity) {
+                (e.using, e.use_done) = ((ticks, off_hand), Some((held.item, ticks, slot)));
+                d.events
+                    .push(DimEvent::Using { entity, using: Some((ticks, off_hand)) });
+            }
+        };
         if ticks > 0 && !finishing {
             let Some(e) = self.entities.get_mut(entity) else { return false };
             // Asked again while at it (an AI asking every tick), it goes on.
@@ -919,10 +949,10 @@ impl Dim {
             {
                 return true;
             }
-            (e.using, e.use_done) = ((ticks, off_hand), Some((held.item, ticks, slot)));
-            self.events
-                .push(DimEvent::Using { entity, using: Some((ticks, off_hand)) });
-            return true;
+            if ticks != abi::USE_HOLD || def.on_use.is_none() {
+                start(self);
+                return true;
+            }
         }
         let mut used = false;
         let gifts = c
@@ -997,6 +1027,9 @@ impl Dim {
             }
         }
         if used {
+            if ticks == abi::USE_HOLD && !finishing && self.entities.inventory_slot(entity, slot).item == held.item {
+                start(self);
+            }
             self.emit_engine(
                 space_id,
                 c,

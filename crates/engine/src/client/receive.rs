@@ -573,13 +573,14 @@ impl Client {
             let (resets, whole) = (batch.resets, batch.whole);
             let mut landings = batch.landings;
             self.world.begin_batch(whole);
-            let mut items = batch.out.into_iter();
+            // Leave a third of the remaining slice for end_batch to refresh mesh neighbors.
+            let until = self.budget - self.budget.saturating_sub(start.elapsed()) / 3;
+            let mut items = batch.out;
             while let Some(o) = items.next() {
                 self.world.apply_update(o);
-                if !whole && start.elapsed() >= self.budget {
-                    let out: Vec<terrain::Out> = items.collect();
-                    if !out.is_empty() {
-                        self.terrain_left = Some(terrain::Batch { resets, whole, out, landings: std::mem::take(&mut landings) });
+                if !whole && start.elapsed() >= until {
+                    if items.len() != 0 {
+                        self.terrain_left = Some(terrain::Batch { resets, whole, out: items, landings: std::mem::take(&mut landings) });
                     }
                     break;
                 }
@@ -589,6 +590,9 @@ impl Client {
                 if let Some(landing) = self.landings.get_mut(&frame) {
                     landing.ready = true;
                 }
+            }
+            if self.terrain_left.is_some() {
+                break;
             }
         }
     }

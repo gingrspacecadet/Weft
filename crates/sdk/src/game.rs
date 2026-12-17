@@ -224,6 +224,27 @@ impl World {
         let id = unsafe { (host().place)(self.raw(), Str::new(template.name()), &pos, transform.0 as u32, palette) };
         (id != 0).then_some(id)
     }
+    /// Capture the inclusive box in /structure JSON format. Keep the string in memory
+    /// or save it with std::fs::write. Includes gridless parts and saved block data.
+    pub fn capture_structure(&self, from: impl Into<BlockPos>, to: impl Into<BlockPos>) -> Option<String> {
+        unsafe extern "C" fn write(dst: *mut core::ffi::c_void, s: Str) {
+            unsafe {
+                *dst.cast::<String>() = s.as_str().to_owned();
+            }
+        }
+        let mut json = String::new();
+        unsafe {
+            (host().capture_structure)(self.raw(), &from.into(), &to.into(), core::ptr::from_mut(&mut json).cast(), write);
+        }
+        (!json.is_empty()).then_some(json)
+    }
+
+    /// Place a captured structure or a saved JSON template. Returns the undo handle.
+    pub fn place_structure(&self, json: &str, pos: impl Into<BlockPos>, transform: crate::Transform) -> Option<u64> {
+        let id = unsafe { (host().place_structure)(self.raw(), Str::new(json), &pos.into(), transform.0 as u32) };
+        (id != 0).then_some(id)
+    }
+
     /// Puts feature `feature` into the world now as if it started at `pos` (its plan or template,
     /// with what they bring). What undoes it, `None` when part of it isn't loaded.
     pub fn place_feature(&self, feature: &crate::Feature, pos: impl Into<BlockPos>) -> Option<u64> {
@@ -2242,8 +2263,18 @@ impl RecipeView {
         unsafe { (host().recipe_output)(Str::new(&self.kind), self.index, index, &mut stack, &mut chance) };
         (stack, chance)
     }
-    /// What else one run of it gives this time, its pools rolled.
+    /// The nonempty primary output followed by the rolled pools.
     pub fn roll(&self, w: &crate::World) -> Vec<ItemStack> {
+        let mut items = self.roll_extras(w);
+        let main = self.output_at(0).0;
+        if !main.is_empty() {
+            items.insert(0, main);
+        }
+        items
+    }
+
+    /// Only the pools, for machines that already paid out the primary result.
+    pub fn roll_extras(&self, w: &crate::World) -> Vec<ItemStack> {
         let mut buf = vec![ItemStack::EMPTY; 256];
         let n = unsafe { (host().recipe_roll)(w.raw(), Str::new(&self.kind), self.index, buf.as_mut_ptr(), buf.len()) };
         buf.truncate(n.min(buf.len()));

@@ -440,15 +440,20 @@ pub unsafe extern "C" fn client_command(c: *mut abi::ClientCtx, op: u32, text: S
             op_::BENCH => r.bench = Some(crate::bench::Bench::new(&text, num.max(0.1) as f32)),
             op_::RESPAWN => r.handle(vec![Request::Respawn]),
             op_::RUN_COMMAND => return r.run_command(&text) as u64,
-            op_::MENU_SORT => {
+            op_::MENU_SORT | op_::MENU_TRANSFER => {
                 let Some(g) = r.game.as_mut().filter(|g| g.client.menu.is_some()) else { return 0 };
                 let slot = if num < 0.0 { u32::MAX } else { num as u32 };
-                g.client.click_menu(slot, crate::server::menu::SORT, false);
+                let action = if op == op_::MENU_SORT { crate::server::menu::SORT } else { crate::server::menu::TRANSFER };
+                g.client.click_menu(slot, action, false);
             }
             _ => return 0,
         }
         1
     }
+}
+
+pub unsafe extern "C" fn client_has_translation(ctx: *mut weft_abi::ClientCtx, key: weft_abi::Str) -> u32 {
+    u32::from(unsafe { run(ctx) }.is_some_and(|r| r.lang.has(unsafe { key.as_str() })))
 }
 
 pub unsafe extern "C" fn client_translate(c: *mut abi::ClientCtx, key: Str, args: Slice<abi::UiArg>) -> Str {
@@ -658,7 +663,13 @@ pub unsafe extern "C" fn client_menu(c: *mut abi::ClientCtx, out: *mut abi::Open
     unsafe {
         match client(c).and_then(|cl| cl.menu.as_ref()) {
             Some(m) => {
-                *out = abi::OpenMenu { kind: m.kind, window: m.window, slots: m.slots.len() as u32 };
+                let menu = &crate::content::content().game.menus[m.kind as usize];
+                let sortable_container = menu
+                    .groups
+                    .iter()
+                    .any(|g| g.owner == abi::slot_owner::HOLDER && g.flags & abi::slot_flags::ALLOW_SORTING != 0)
+                    as u32;
+                *out = abi::OpenMenu { sortable_container, kind: m.kind, window: m.window, slots: m.slots.len() as u32 };
                 1
             }
             None => 0,

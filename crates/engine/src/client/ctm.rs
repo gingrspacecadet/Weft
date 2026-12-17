@@ -76,6 +76,8 @@ struct Rule {
     /// Bit per face direction.
     faces: u8,
     inner_seams: bool,
+    ignore_corners: bool,
+    tint: Option<u8>,
     /// The block states it is for, a bit each (`refs::compile`); empty: any.
     blocks: Vec<u64>,
     heights: Vec<(i32, i32)>,
@@ -432,7 +434,20 @@ pub fn load(assets: &Assets, c: &Content, looks: &Looks, mut names: Names) -> (C
                     }
                 }
             });
+            let tint = kv.get("tint").and_then(|&kind| {
+                if kind == "none" {
+                    return Some(0);
+                }
+                let id = if kind.contains(':') { kind.to_owned() } else { format!("core:{kind}") };
+                let index = c.tint_kinds.iter().position(|k| k.0 == id);
+                if index.is_none() {
+                    log::warn!("{name}: unknown tint {kind}");
+                }
+                index.map(|i| i as u8 + 1)
+            });
             ctm.rules.push(Rule {
+                tint,
+                ignore_corners: kv.get("ignore_corners") == Some(&"true"),
                 method,
                 connect: match kv.get("connect").copied() {
                     Some("block") => Connect::Block,
@@ -557,6 +572,9 @@ pub fn load(assets: &Assets, c: &Content, looks: &Looks, mut names: Names) -> (C
 }
 
 impl Rule {
+    fn layer(&self, tile: usize, tint: u8) -> Option<crate::content::FaceLayer> {
+        Some(crate::content::FaceLayer { tex: *self.tiles.get(tile)?, tint: self.tint.unwrap_or(tint) })
+    }
     fn covers(&self, state: u32) -> bool {
         self.blocks.is_empty() || crate::refs::has(&self.blocks, state)
     }
@@ -689,14 +707,24 @@ impl Ctm {
     /// Texture for face `dir` of the block at `(x, y, z)` in the cube, `tex` being its plain one.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve(&self, c: &Content, n: &Neighborhood, x: i32, y: i32, z: i32, dir: usize, turn: u8, tex: u32, offset: [i32; 3]) -> u32 {
-        match self.by_texture.get(tex as usize) {
-            Some(&(start, len)) if len > 0 => self
-                .picks(c, n, x, y, z, dir, turn, tex, start as usize..(start + len) as usize, offset, false)
-                .next()
-                .map_or(tex, |(rule, tile)| rule.tiles.get(tile).copied().unwrap_or(tex)),
-            _ => tex,
-        }
+    pub fn resolve(
+        &self,
+        c: &Content,
+        n: &Neighborhood,
+        x: i32,
+        y: i32,
+        z: i32,
+        dir: usize,
+        turn: u8,
+        layer: crate::content::FaceLayer,
+        offset: [i32; 3],
+    ) -> crate::content::FaceLayer {
+        let tex = layer.tex;
+        let Some(&(start, len)) = self.by_texture.get(tex as usize).filter(|v| v.1 > 0) else { return layer };
+        self.picks(c, n, x, y, z, dir, turn, tex, start as usize..(start + len) as usize, offset, false)
+            .next()
+            .and_then(|(rule, tile)| rule.layer(tile, layer.tint))
+            .unwrap_or(layer)
     }
 
     /// Additional material layers in resource-pack rule order.
@@ -710,16 +738,17 @@ impl Ctm {
         z: i32,
         dir: usize,
         turn: u8,
-        tex: u32,
+        layer: crate::content::FaceLayer,
         offset: [i32; 3],
-    ) -> impl Iterator<Item = u32> + 'a {
+    ) -> impl Iterator<Item = crate::content::FaceLayer> + 'a {
+        let tex = layer.tex;
         let (start, len) = self
             .by_texture
             .get(tex as usize)
             .copied()
             .unwrap_or_default();
         self.picks(c, n, x, y, z, dir, turn, tex, start as usize..(start + len) as usize, offset, true)
-            .filter_map(|(rule, tile)| rule.tiles.get(tile).copied())
+            .filter_map(move |(rule, tile)| rule.layer(tile, layer.tint))
     }
 
     /// Whether `state` shows `tex` on face `dir`, in any of its layers, tinted or not.
@@ -794,12 +823,16 @@ impl Ctm {
                         .into_iter()
                         .enumerate()
                     {
-                        if connects(a, b) {
+                        if (!rule.ignore_corners || bit % 2 == 0) && connects(a, b) {
                             bits |= 1 << bit;
                         }
                     }
                     if overlay && bits == 0 {
                         return None;
+                    }
+                    if rule.ignore_corners {
+                        let sides = bits as u8;
+                        bits |= (sides.rotate_left(1) & sides.rotate_right(1)) as usize;
                     }
                     CTM47[bits] as usize
                 }

@@ -167,11 +167,15 @@ impl Vision {
         {
             return false;
         }
-        !self.occlusion
-            || world
-                .raycast(origin, delta, squared.sqrt(), Ray::blocks())
-                .is_none()
+        !self.occlusion || clear_view(world, origin, point)
     }
+}
+
+pub(super) fn clear_view(world: &World, origin: Vec3, point: Vec3) -> bool {
+    let delta = point - origin;
+    world
+        .raycast(origin, delta, delta.length_squared().sqrt(), Ray::blocks())
+        .is_none()
 }
 
 fn dot(a: Vec3, b: Vec3) -> f64 {

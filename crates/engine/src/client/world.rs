@@ -236,7 +236,42 @@ impl LiquidSampler<'_> {
 /// when every biome is 0.
 struct Column {
     biomes: Option<Box<[u16; 256]>>,
-    cubes: u32,
+    // Sorted by height so a vertical step can rebuild the mask without probing the cube
+    // map or reading palettes for the entire view. Gaps cost nothing, even after teleporting.
+    layers: Vec<(i32, Visibility)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Visibility {
+    shown: bool,
+    air: bool,
+    clear: bool,
+    sky: bool,
+}
+
+impl Visibility {
+    fn of(s: &Slot) -> Self {
+        let air = s.cube.uniform_state() == Some(AIR);
+        let c = content();
+        let clear = air
+            || s.cube
+                .palette()
+                .iter()
+                .all(|&p| p == AIR || c.states[p as usize].layer == weft_abi::RenderLayer::Translucent);
+        Self { shown: s.shown, air, clear, sky: s.sky & ABOVE != 0 }
+    }
+}
+
+impl Column {
+    fn record(&mut self, y: i32, next: Visibility) -> bool {
+        match self.layers.binary_search_by_key(&y, |l| l.0) {
+            Ok(i) => std::mem::replace(&mut self.layers[i].1, next) != next,
+            Err(i) => {
+                self.layers.insert(i, (y, next));
+                true
+            }
+        }
+    }
 }
 
 /// Biome colors are averaged over (2 BLEND + 1)^2 blocks.
@@ -338,7 +373,7 @@ impl ClientWorld {
     pub fn mark_shown(&mut self, pos: IVec3) {
         if let Some(s) = self.cubes.get_mut(&pos).filter(|s| !s.shown) {
             s.shown = true;
-            self.changed_columns.insert(IVec2::new(pos.x, pos.z));
+            self.update_column(pos);
         }
     }
 
@@ -359,16 +394,38 @@ impl ClientWorld {
                     .column(seed, col.x * 16 + 8, col.y * 16 + 8)
                     .is_some_and(|c| c.height >> 4 < lo)
         };
-        let see = |p: u32| p == AIR || through && c.states[p as usize].layer == weft_abi::RenderLayer::Translucent;
-        let clear = |s: &Slot| match s.cube.uniform_state() {
-            Some(state) => see(state),
-            None => through && s.cube.palette().iter().all(|&p| see(p)),
-        };
+        let Some(column) = self.columns.get(&col) else { return false };
+        let mut layers = column
+            .layers
+            .iter()
+            .rev()
+            .skip_while(|l| l.0 > self.range.1)
+            .peekable();
         shows_ground(self.range, self.eye, land_below, |y| {
-            self.cubes
-                .get(&IVec3::new(col.x, y, col.y))
-                .map(|s| (s.shown, clear(s), s.sky & ABOVE != 0))
+            layers
+                .next_if(|l| l.0 == y)
+                .map(|(_, v)| (v.shown, if through { v.clear } else { v.air }, v.sky))
         })
+    }
+
+    fn update_column(&mut self, pos: IVec3) {
+        let col = IVec2::new(pos.x, pos.z);
+        if self
+            .columns
+            .get_mut(&col)
+            .unwrap()
+            .record(pos.y, Visibility::of(&self.cubes[&pos]))
+        {
+            self.changed_columns.insert(col);
+        }
+    }
+
+    pub(super) fn shown_layers(&self, col: IVec2) -> impl Iterator<Item = i32> + '_ {
+        self.columns
+            .get(&col)
+            .into_iter()
+            .flat_map(|c| &c.layers)
+            .filter_map(|&(y, v)| (v.shown && (self.range.0..=self.range.1).contains(&y)).then_some(y))
     }
 
     pub(super) fn lod_range(&self) -> (i32, i32) {
@@ -504,8 +561,8 @@ impl ClientWorld {
         b.touched.extend(masks);
         let mut members: Vec<IVec3> = std::mem::take(&mut b.touched)
             .into_par_iter()
+            .with_min_len(64)
             .flat_map_iter(|(p, mask)| around(p, mask))
-            .filter(|p| self.cubes.contains_key(p))
             .collect();
         members.par_sort_unstable_by_key(|p| p.to_array());
         members.dedup();
@@ -517,12 +574,13 @@ impl ClientWorld {
         let cubes = &self.cubes;
         let todo: Vec<(IVec3, Option<bool>)> = members
             .par_iter()
-            .map(|&p| {
-                let new_air = cubes[&p].cube.uniform_state() == Some(AIR)
+            .with_min_len(64)
+            .filter_map(|&p| {
+                let new_air = cubes.get(&p)?.cube.uniform_state() == Some(AIR)
                     && fresh
                         .binary_search_by_key(&p.to_array(), |f| f.to_array())
                         .is_ok();
-                (p, (!new_air).then(|| self.neighbors_known(p)))
+                Some((p, (!new_air).then(|| self.neighbors_known(p))))
             })
             .collect();
         for (p, known) in todo {
@@ -580,7 +638,7 @@ impl ClientWorld {
         let mut fresh = false;
         let column = self.columns.entry(col).or_insert_with(|| {
             fresh = true;
-            Column { biomes: None, cubes: 0 }
+            Column { biomes: None, layers: Vec::new() }
         });
         if fresh || column.biomes.is_none() && cube.biomes.is_some() {
             column.biomes = column.biomes.take().or_else(|| cube.biomes.clone());
@@ -593,12 +651,13 @@ impl ClientWorld {
         match self.cubes.entry(pos) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 self.next_rev += 1;
-                e.insert(Slot { cube, version: 0, hidden, sky, dirty: false, shown: false, rev: self.next_rev, stamp: self.next_rev });
+                let s =
+                    e.insert(Slot { cube, version: 0, hidden, sky, dirty: false, shown: false, rev: self.next_rev, stamp: self.next_rev });
+                column.record(pos.y, Visibility::of(s));
                 self.changed_columns.insert(col);
                 if let Some(b) = &mut self.open {
                     b.fresh.push(pos);
                 }
-                self.columns.get_mut(&col).unwrap().cubes += 1;
                 self.touch(pos, ALL_AROUND);
             }
             std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -610,6 +669,9 @@ impl ClientWorld {
                 s.stamp = self.next_rev;
                 if !s.cube.same_blocks(&old) {
                     s.rev = self.next_rev;
+                }
+                if (fresh_hidden || s.rev == s.stamp) && column.record(pos.y, Visibility::of(s)) {
+                    self.changed_columns.insert(col);
                 }
                 if fresh_hidden {
                     self.touch(pos, ALL_AROUND);
@@ -680,8 +742,9 @@ impl ClientWorld {
             self.unloaded.push(slot);
             let col = IVec2::new(pos.x, pos.z);
             if let Some(c) = self.columns.get_mut(&col) {
-                c.cubes -= 1;
-                if c.cubes == 0 {
+                let i = c.layers.binary_search_by_key(&pos.y, |l| l.0).unwrap();
+                c.layers.remove(i);
+                if c.layers.is_empty() {
                     self.columns.remove(&col);
                 }
             }
@@ -738,6 +801,7 @@ impl ClientWorld {
         }
         let l = p & 15;
         self.touch(cp, around_mask(l.x, l.y, l.z));
+        self.update_column(cp);
         self.relight_at(p, Some(was));
     }
 
@@ -1251,7 +1315,12 @@ const ABOVE: u32 = 1 << 22;
 /// `column_shown` over a column's cubes by height: (drawn, all air, nothing but sky above it for
 /// now), `None` when not here. Cubes missing under the camera may still hold ground, unless the
 /// next one down says they are the sky over a column whose ground came first.
-fn shows_ground(range: (i32, i32), eye: i32, land_below: impl FnOnce() -> bool, cube: impl Fn(i32) -> Option<(bool, bool, bool)>) -> bool {
+fn shows_ground(
+    range: (i32, i32),
+    eye: i32,
+    land_below: impl FnOnce() -> bool,
+    mut cube: impl FnMut(i32) -> Option<(bool, bool, bool)>,
+) -> bool {
     let (lo, hi) = range;
     let mut gap = false;
     for y in (lo..=hi).rev() {

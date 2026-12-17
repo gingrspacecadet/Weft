@@ -785,8 +785,10 @@ pub async fn growth(t: T) -> R {
     t.cmd(&format!("/tp {} {} {}", f[0], f[1], f[2])).await?;
     t.secs(1.0).await?;
     t.loaded().await?;
-    t.secs(0.5).await?;
-    t.check_eq(t.block(add(cane2, [0, 2, 0])).await?, "base:sugar_cane".to_string(), "sugar cane grown while unloaded");
+    let upper = add(cane2, [0, 2, 0]);
+    let cane_state = Block::named("base:sugar_cane").id();
+    t.until("sugar cane grown while unloaded", Duration::from_secs(8), |t| t.c().block(upper) == Some(cane_state))
+        .await?;
     Ok(())
 }
 
@@ -816,7 +818,7 @@ pub async fn catch_up(t: T) -> R {
     t.secs(0.3).await?;
     t.check_eq(t.block(dirt).await?, "base:dirt".to_string(), "bare dirt is still dirt");
     t.op("skip 199000").await?;
-    // Made up at once, in the tick after the jump.
+    // The machines make up the missed ticks and the growth queue advances.
     t.secs(1.0).await?;
     t.check_eq(t.block(dirt).await?, "base:grass".to_string(), "grass took the bare dirt");
     t.check_eq(t.block(covered).await?, "base:dirt".to_string(), "grass under limestone died");

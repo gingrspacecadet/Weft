@@ -58,15 +58,18 @@ pub struct TextureId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineId(pub u32);
 
-/// Global WGSL declarations every shader can use. Texture handles index into these arrays.
-/// The `mipped` samplers clamp too: textures are never tiled, and wrapping would blend the edge
-/// texels of a face with the opposite edge (seams between overlays and cutout blocks).
+/// Sampler bindings following the textures in [`PRELUDE`].
+pub const SAMPLER_COUNT: usize = 5;
+
+/// Global WGSL declarations every shader can use. Blocks normally clamp to the face edges.
+/// Use `linear_repeat_mipped` for a surface that actually tiles.
 pub const PRELUDE: &str = r#"enable wgpu_binding_array;
 @group(0) @binding(0) var textures: binding_array<texture_2d<f32>, 65536>;
 @group(0) @binding(1) var nearest_clamp: sampler;
 @group(0) @binding(2) var linear_clamp: sampler;
 @group(0) @binding(3) var nearest_mipped: sampler;
 @group(0) @binding(4) var linear_mipped: sampler;
+@group(0) @binding(5) var linear_repeat_mipped: sampler;
 "#;
 
 /// For GPUs without draws whose count a shader wrote: copies `max` draw records of `stride` words
@@ -166,6 +169,8 @@ impl Format {
 
 #[derive(Clone, Debug)]
 pub struct TextureDesc {
+    /// 1, or a supported multisample count for render attachments.
+    pub samples: u32,
     pub width: u32,
     pub height: u32,
     pub mips: u32,
@@ -214,6 +219,58 @@ pub struct PipelineDesc<'a> {
     pub topology: Topology,
 }
 
+/// Retains world graphics recipes for building pipeline variants on first use.
+#[derive(Default)]
+pub struct PipelineVariants(std::collections::HashMap<PipelineId, (GraphicsRecipe, [Option<PipelineId>; 3])>);
+
+#[derive(Clone)]
+struct GraphicsRecipe {
+    label: String,
+    shader: Shader,
+    vertex: String,
+    fragment: Option<String>,
+    color: Option<Format>,
+    depth: Option<DepthState>,
+    blend: Blend,
+    cull_back: bool,
+    topology: Topology,
+}
+
+impl GraphicsRecipe {
+    fn new(desc: &PipelineDesc) -> Self {
+        Self {
+            label: desc.label.into(),
+            shader: desc.shader.clone(),
+            vertex: desc.vertex.into(),
+            fragment: desc.fragment.map(str::to_owned),
+            color: desc.color,
+            depth: desc.depth,
+            blend: desc.blend,
+            cull_back: desc.cull_back,
+            topology: desc.topology,
+        }
+    }
+
+    fn desc(&self) -> PipelineDesc<'_> {
+        PipelineDesc {
+            label: &self.label,
+            shader: &self.shader,
+            vertex: &self.vertex,
+            fragment: self.fragment.as_deref(),
+            color: self.color,
+            depth: self.depth,
+            blend: self.blend,
+            cull_back: self.cull_back,
+            topology: self.topology,
+        }
+    }
+}
+
+/// Reduces reversed-Z depth to the farthest sample. Uncovered pixels remain open to occlusion.
+pub fn multisample_depth_source(group: u32) -> String {
+    include_str!("multisample_depth.wgsl").replace("@group(1)", &format!("@group({group})"))
+}
+
 pub struct ComputeDesc<'a> {
     pub label: &'a str,
     pub shader: &'a Shader,
@@ -229,6 +286,8 @@ pub enum Target {
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
     BeginPass {
+        /// Where to resolve multisampled color at the end of the pass.
+        resolve: Option<Target>,
         color: Option<(Target, Option<[f32; 4]>)>,
         depth: Option<(TextureId, Option<f32>)>,
     },
@@ -425,6 +484,8 @@ pub trait Backend: Send {
     fn surface_size(&self) -> (u32, u32);
     fn resize(&mut self, width: u32, height: u32);
     fn set_vsync(&mut self, vsync: bool);
+    /// Highest supported world sample count no greater than the request.
+    fn msaa_samples(&self, requested: u32) -> u32;
     /// The window's surface went away (an Android app sent to the background), or came back with
     /// `Some`: no frames begin in between. Only phones do this, and only Vulkan runs there.
     fn set_surface(&mut self, _window: Option<&dyn Window>) {}
@@ -447,7 +508,38 @@ pub trait Backend: Send {
     fn texture_index(&self, texture: TextureId) -> u32;
     fn destroy_texture(&mut self, texture: TextureId);
 
-    fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error>;
+    fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error> {
+        let id = self.create_graphics_pipeline(desc, 1)?;
+        if desc.color == Some(Format::Surface) && desc.depth.is_some() {
+            self.pipeline_variants()
+                .0
+                .insert(id, (GraphicsRecipe::new(desc), [None; 3]));
+        }
+        Ok(id)
+    }
+
+    fn create_graphics_pipeline(&mut self, desc: &PipelineDesc, samples: u32) -> Result<PipelineId, Error>;
+    fn destroy_pipeline_raw(&mut self, pipeline: PipelineId);
+    fn pipeline_variants(&mut self) -> &mut PipelineVariants;
+
+    fn pipeline_for_pass(&mut self, id: PipelineId, samples: u32) -> Result<PipelineId, Error> {
+        if samples == 1 {
+            return Ok(id);
+        }
+        let index = samples.ilog2() as usize - 1;
+        let (recipe, variants) = self
+            .pipeline_variants()
+            .0
+            .get(&id)
+            .expect("multisampled world pipeline");
+        if let Some(variant) = variants[index] {
+            return Ok(variant);
+        }
+        let recipe = recipe.clone();
+        let variant = self.create_graphics_pipeline(&recipe.desc(), samples)?;
+        self.pipeline_variants().0.get_mut(&id).unwrap().1[index] = Some(variant);
+        Ok(variant)
+    }
     fn create_compute(&mut self, desc: &ComputeDesc) -> Result<PipelineId, Error>;
     /// Compiles `desc` on another thread into the kept shaders (`BackendDesc::cache`), so that
     /// `create_compute` of it later takes no time: a phone's driver needs most of a minute over a
@@ -457,7 +549,14 @@ pub trait Backend: Send {
     fn compiling(&self) -> bool {
         false
     }
-    fn destroy_pipeline(&mut self, pipeline: PipelineId);
+    fn destroy_pipeline(&mut self, pipeline: PipelineId) {
+        if let Some((_, variants)) = self.pipeline_variants().0.remove(&pipeline) {
+            for variant in variants.into_iter().flatten() {
+                self.destroy_pipeline_raw(variant);
+            }
+        }
+        self.destroy_pipeline_raw(pipeline);
+    }
 
     /// Waits for the staging slot before a budgeted batch of uploads.
     fn prepare_uploads(&mut self);

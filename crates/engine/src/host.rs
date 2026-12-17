@@ -37,6 +37,7 @@ pub static HOST: Host = Host {
     component_info,
     block_info,
     item_info,
+    block_center,
     block_get,
     world_dimension,
     block_set,
@@ -128,6 +129,7 @@ pub static HOST: Host = Host {
     reg_after_init,
     reg_tooltip,
     tooltip_edit: crate::hud::tooltip_edit,
+    tooltip_has_translation: crate::hud::tooltip_has_translation,
     tooltip_translate: crate::hud::tooltip_translate,
     reg_camera_frame,
     client_pose_bone: crate::app::api::client_pose_bone,
@@ -157,6 +159,7 @@ pub static HOST: Host = Host {
     client_control: crate::app::api::client_set_player,
     client_op: crate::app::api::client_command,
     client_text: crate::app::api::client_text,
+    client_has_translation: crate::app::api::client_has_translation,
     client_translate: crate::app::api::client_translate,
     client_sound_stream_open: crate::app::api::client_sound_stream_open,
     client_sound_stream_push: crate::app::api::client_sound_stream_push,
@@ -214,6 +217,7 @@ pub static HOST: Host = Host {
     set_player_permission,
     reg_command_branch,
     particle_burst,
+    set_signal,
     signal_at,
     client_particle_burst: crate::app::api::client_particle_burst,
     config_value,
@@ -240,6 +244,8 @@ pub static HOST: Host = Host {
     navigating,
     navigate_with,
     block_list,
+    capture_structure,
+    place_structure,
     place,
     unplace,
     plan_op,
@@ -284,6 +290,37 @@ unsafe extern "C" fn block_list(index: u32) -> abi::Slice<[u32; 2]> {
     try_content()
         .and_then(|c| c.ref_lists.get(index as usize))
         .map_or(abi::Slice::EMPTY, |l| abi::Slice::new(l))
+}
+
+unsafe extern "C" fn capture_structure(
+    w: *mut abi::WorldCtx,
+    from: *const abi::BlockPos,
+    to: *const abi::BlockPos,
+    data: *mut core::ffi::c_void,
+    write: unsafe extern "C" fn(*mut core::ffi::c_void, Str),
+) {
+    unsafe {
+        let (a, b) = (ip(from), ip(to));
+        let (lo, hi) = (a.min(b), a.max(b));
+        let Some(size) = Dim::capture_size(lo, hi) else { return };
+        let Some(parts) = dim(w).capture(space_id(w), content(), lo, hi) else { return };
+        write(data, Str::new(&crate::template::write_json(size, &parts)));
+    }
+}
+
+unsafe extern "C" fn place_structure(w: *mut abi::WorldCtx, json: Str, pos: *const abi::BlockPos, transform: u32) -> u64 {
+    unsafe {
+        let c = content();
+        let Ok(parts) = crate::template::read_json(json.as_str().as_bytes()) else { return 0 };
+        let mut errors = Vec::new();
+        let t = crate::template::TemplateDef::from_parts("captured", parts, |b| c.parse_state(b), &mut errors);
+        if !errors.is_empty() {
+            return 0;
+        }
+        dim(w)
+            .place_template(space_id(w), c, &t, ip(pos), crate::template::Transform::new(transform), None)
+            .unwrap_or(0)
+    }
 }
 
 unsafe extern "C" fn place(w: *mut abi::WorldCtx, name: Str, pos: *const abi::BlockPos, transform: u32, palette: Str) -> u64 {
@@ -716,6 +753,17 @@ unsafe extern "C" fn brain_gaze(
 
 fn ip(p: *const abi::BlockPos) -> IVec3 {
     crate::world::ivec(unsafe { *p })
+}
+
+unsafe extern "C" fn block_center(w: *mut abi::WorldCtx, pos: *const abi::BlockPos) -> abi::Vec3 {
+    let (d, frame, p) = unsafe { (dim(w), space_id(w), ip(pos)) };
+    let shift = d
+        .seen(frame, p)
+        .and_then(|s| d.resident(frame, p, s))
+        .map_or(glam::DVec3::ZERO, |part| part.shift());
+    (p.as_dvec3() + shift + glam::DVec3::splat(0.5))
+        .to_array()
+        .into()
 }
 
 unsafe extern "C" fn block_get(w: *mut abi::WorldCtx, pos: *const abi::BlockPos) -> u32 {
@@ -2688,6 +2736,10 @@ unsafe extern "C" fn particle_burst(w: *mut abi::WorldCtx, who: abi::Who, b: *co
             misuse("particles", || format!("no particle {}", b.kind));
         }
     }
+}
+
+unsafe extern "C" fn set_signal(w: *mut abi::WorldCtx, pos: *const abi::BlockPos, level: u8) -> u32 {
+    unsafe { dim(w).set_signal(space_id(w), content(), ip(pos), level) as u32 }
 }
 
 unsafe extern "C" fn signal_at(w: *mut abi::WorldCtx, pos: *const abi::BlockPos) -> u32 {

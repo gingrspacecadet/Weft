@@ -24,6 +24,7 @@ struct Network {
 pub struct Channel {
     conduit: u32,
     storage: u32,
+    producers: Option<u32>,
 }
 
 pub fn freeze(game: &mut crate::registry::Game, c: &crate::components::Components, states: usize, errors: &mut Vec<String>) {
@@ -33,7 +34,7 @@ pub fn freeze(game: &mut crate::registry::Game, c: &crate::components::Component
     let text = |id, name| c.id(name).and_then(|comp| c.text(kind as usize, id, comp));
     if let Some(conduit) = c.id(weft_abi::comp::CONDUCTOR) {
         game.resource_networks
-            .push(Channel { conduit, storage: game.energy });
+            .push(Channel { conduit, storage: game.energy, producers: None });
     }
     let mut storages = FxHashSet::default();
     storages.insert(game.energy);
@@ -54,7 +55,17 @@ pub fn freeze(game: &mut crate::registry::Game, c: &crate::components::Component
             // A channel can be declared by a library and only get conduits when a mod adds them.
             continue;
         };
-        game.resource_networks.push(Channel { conduit, storage });
+        let producers = if let Some(tag) = text(id, "core:resource_producers") {
+            let Some(t) = c.id(tag) else {
+                errors.push(format!("{name}: unknown producer tag {tag}"));
+                continue;
+            };
+            Some(t)
+        } else {
+            None
+        };
+        game.resource_networks
+            .push(Channel { conduit, storage, producers });
     }
     for (i, channel) in game.resource_networks.iter().enumerate() {
         for state in 0..states as u32 {
@@ -144,7 +155,7 @@ impl Grid {
 
     pub fn tick(&mut self, e: &mut Entities, frame: u64, c: &Content, catch_up: Option<&FxHashMap<u64, u32>>) {
         for (net, channel) in self.channels.iter_mut().zip(&c.game.resource_networks) {
-            net.tick(e, frame, channel.storage, catch_up);
+            net.tick(e, frame, c, channel, catch_up);
         }
     }
 }
@@ -189,7 +200,8 @@ impl Network {
 
     /// `catch_up`: a part of a catch-up, the machines making up ticks and how many (their rates
     /// count that many times); the others sit it out.
-    fn tick(&mut self, e: &mut Entities, frame: u64, comp: u32, catch_up: Option<&FxHashMap<u64, u32>>) {
+    fn tick(&mut self, e: &mut Entities, frame: u64, c: &Content, channel: &Channel, catch_up: Option<&FxHashMap<u64, u32>>) {
+        let comp = channel.storage;
         if self.dirty {
             self.rebuild(e, frame, comp);
         }
@@ -199,10 +211,16 @@ impl Network {
             for &id in net {
                 let Some(v) = read(e, comp, id) else { continue };
                 let n = catch_up.map_or(1, |m| m.get(&id).copied().unwrap_or(0)) as i64;
-                if v.max_out > 0 && v.stored > 0 {
+                let producer = channel.producers.map(|tag| {
+                    e.blocks.get(&id).is_some_and(|b| {
+                        c.components
+                            .has(weft_abi::entry_kind::BLOCK as usize, c.blocks[b.kind as usize].first_state, tag)
+                    })
+                });
+                if producer != Some(false) && v.max_out > 0 && v.stored > 0 {
                     offer.push((id, v.max_out.saturating_mul(n).min(v.stored)));
                 }
-                if v.max_in > 0 && v.stored < v.capacity {
+                if producer != Some(true) && v.max_in > 0 && v.stored < v.capacity {
                     want.push((
                         id,
                         v.max_in

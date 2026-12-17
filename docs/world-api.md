@@ -42,6 +42,10 @@ fn drill_hit(w: World, pos: BlockPos, facing: Dir) -> Option<weft_sdk::abi::RayH
 }
 ```
 
+## Structure snapshots
+
+`w.capture_structure(from, to)` returns the inclusive box as an optional JSON string in the same format as `/structure`. It includes gridless parts and saved block data. Keep it in memory or round-trip it with `std::fs::write` and `std::fs::read_to_string`. Pass the string to `w.place_structure(&json, pos, transform)` and keep the returned placement id for `w.unplace(id)`.
+
 ## Seeds
 
 The world's seed (`seed`, and `seed_at(pos)`, `seed_of_cube(pos)` for a number that belongs to a place: what a chest holds when first opened, a villager's trades)

@@ -172,25 +172,23 @@ fn atmosphere_sample_pixel(cell: vec2<u32>, size: vec2<u32>, stride: u32) -> vec
 }
 
 var<workgroup> occupied_cloud_brick: atomic<u32>;
-var<workgroup> keep_cloud_brick: u32;
+struct CloudStrip {
+    offset: vec2<u32>,
+}
+var<immediate> cloud_strip: CloudStrip;
 
 @compute @workgroup_size(8, 8)
-fn cache_cloud_cells(
+fn cache_cloud_strips(
     @builtin(workgroup_id) brick: vec3<u32>,
     @builtin(local_invocation_id) lane: vec3<u32>,
     @builtin(local_invocation_index) index: u32,
 ) {
     let side = i32(scene.atmosphere_cache.x);
-    let start = scene.cloud_cache.xy + vec2<i32>(brick.xy) * CLOUD_BRICK;
-    let previous = scene.cloud_cache.zw;
-    // The toroidal buffer leaves overlapping world bricks at the same addresses.
+    let start = scene.cloud_cache.xy + vec2<i32>(brick.xy + cloud_strip.offset) * CLOUD_BRICK;
     if index == 0u {
-        keep_cloud_brick = u32(previous.x != -2147483647 && all(start >= previous) && all(start < previous + vec2(side)));
         atomicStore(&occupied_cloud_brick, 0u);
     }
-    if workgroupUniformLoad(&keep_cloud_brick) != 0u {
-        return;
-    }
+    workgroupBarrier();
     let cell = start + vec2<i32>(lane.xy);
     // Floor division is required on the negative side of the weather origin.
     let origin = (cell - (cell % 24 + 24) % 24) / 24;

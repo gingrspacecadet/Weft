@@ -133,7 +133,7 @@ impl GameTextures {
         }
         super::looks::set(looks);
         let blank = gpu.create_texture(
-            &TextureDesc { width: 1, height: 1, mips: 1, format: Format::Rgba8Srgb, render_target: false },
+            &TextureDesc { samples: 1, width: 1, height: 1, mips: 1, format: Format::Rgba8Srgb, render_target: false },
             "blank texture",
         );
         gpu.write_texture(blank, 0, &[0, 0, 0, 0]);
@@ -504,7 +504,14 @@ fn upload(gpu: &mut dyn Backend, i: &mut Inner, l: Loaded) {
     let mut glows = Vec::new();
     for (mips, glow) in l.tex.frames.iter().zip(&l.tex.glow) {
         let t = gpu.create_texture(
-            &TextureDesc { width: size, height: size, mips: mips.len() as u32, format: Format::Rgba8Srgb, render_target: false },
+            &TextureDesc {
+                samples: 1,
+                width: size,
+                height: size,
+                mips: mips.len() as u32,
+                format: Format::Rgba8Srgb,
+                render_target: false,
+            },
             label,
         );
         for (m, data) in mips.iter().enumerate() {
@@ -513,8 +520,10 @@ fn upload(gpu: &mut dyn Backend, i: &mut Inner, l: Loaded) {
         let index = gpu.texture_index(t);
         images.push(t);
         let g = glow.as_ref().map_or(u32::MAX, |mask| {
-            let g = gpu
-                .create_texture(&TextureDesc { width: size, height: size, mips: 1, format: Format::R8Unorm, render_target: false }, label);
+            let g = gpu.create_texture(
+                &TextureDesc { samples: 1, width: size, height: size, mips: 1, format: Format::R8Unorm, render_target: false },
+                label,
+            );
             gpu.write_texture(g, 0, mask);
             images.push(g);
             gpu.texture_index(g)

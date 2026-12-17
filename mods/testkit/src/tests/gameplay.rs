@@ -858,6 +858,13 @@ pub async fn fall_damage(t: T) -> R {
     t.c().teleport([s.pos.x, s.pos.y + 12.0, s.pos.z]);
     t.until("falling", Duration::from_secs(5), |t| !t.flag(client::client_flags::ON_GROUND))
         .await?;
+    t.c().menu_open(&screens::PAUSE);
+    t.screen("core:pause").await?;
+    let paused = t.state().pos;
+    t.secs(0.35).await?;
+    t.check_eq(t.state().pos, paused, "the player stays in midair while paused");
+    t.c().menu_close();
+    t.no_screen().await?;
     t.until("landed", Duration::from_secs(10), |t| t.flag(client::client_flags::ON_GROUND))
         .await?;
     // The lowest it gets: full and saturated it heals fast, a point in half a second.
@@ -868,6 +875,39 @@ pub async fn fall_damage(t: T) -> R {
         t.frames(1).await?;
     }
     t.check((10.0..=13.0).contains(&hp), format!("health after a 12 block fall: {hp}, vanilla 11"));
+    Ok(())
+}
+
+/// A floating half-height seat has no nearby full block for the player to stand on.
+pub async fn seat_use(t: T) -> R {
+    t.flat().await?;
+    let seat = add(t.feet(), [0, 2, -3]);
+    let [x, y, z] = seat.map(f64::from);
+    t.set(seat, "base:white_seat").await?;
+    t.sync_blocks(seat, seat).await?;
+    t.op("put me 0 base:gold_block 2").await?;
+    t.c().select_slot(0);
+    t.hold("core:sneak", 1.5);
+    t.secs(0.3).await?;
+    aim(&t, [x + 0.5, y + 0.25, z + 0.5]);
+    t.frames(4).await?;
+    t.press("core:use");
+    t.secs(0.35).await?;
+    let front = add(seat, [0, 0, 1]);
+    t.check_eq(t.block(front).await?, "base:gold_block".to_owned(), "sneaking places against the seat");
+    t.set(front, "air").await?;
+    t.c().select_slot(1);
+    t.sync_blocks(front, front).await?;
+    t.frames(4).await?;
+    t.press("core:use");
+    t.until("seated", Duration::from_secs(3), |t| (t.state().pos.z - z - 0.5).abs() < 0.05)
+        .await?;
+    t.secs(1.5).await?;
+    t.check(t.op("size me").await?.starts_with("0.600 1.800"), "boarding clears the crouch pose");
+    t.press("core:dismount");
+    t.until("standing after dismount", Duration::from_secs(3), |t| t.flag(client::client_flags::ON_GROUND))
+        .await?;
+    t.check((t.state().pos.y - y - 0.5).abs() < 0.01, format!("stood on the seat: {:?}", t.state().pos));
     Ok(())
 }
 
@@ -997,13 +1037,17 @@ pub async fn ladder_sides(t: T) -> R {
     t.look_at(c);
     t.frames(3).await?;
     t.shot("two_sides").await?;
+    t.cmd(&at(add(c, [0, 0, 4]))).await?;
     t.set(north, "air").await?;
     t.secs(0.3).await?;
     t.check_eq(t.op(&side("north")).await?, "false".to_string(), "a side without its wall falls off");
     t.check_eq(t.op(&side("west")).await?, "true".to_string(), "the other stays");
+    t.check_eq(t.count_near("item", 6.0).await?, 1, "the detached side drops once");
+    t.cmd("/clear entity @e[type=core:item]").await?;
     t.set(west, "air").await?;
     t.secs(0.3).await?;
     t.check_eq(t.op(&format!("get {} {} {}", c[0], c[1], c[2])).await?, "core:air".to_string(), "with no side left it goes");
+    t.check_eq(t.count_near("item", 6.0).await?, 1, "the last side drops once too");
     Ok(())
 }
 
@@ -1496,12 +1540,13 @@ pub async fn surface_placement(t: T) -> R {
     let f = t.feet();
     let cell = [f[0], (f[1] + 15).div_euclid(16) * 16 - 1, f[2] - 3];
     let point = |x, y, z| [f64::from(cell[0]) + x, f64::from(cell[1]) + y, f64::from(cell[2]) + z];
+    t.press("core:placement_mode");
+    t.frames(2).await?;
+    // Starting flight on the ground can cancel it on the next physics step.
+    t.c().teleport(point(0.5, 0.0, 3.2));
     t.c().set_flying(true);
     t.until("flying beside the slab", Duration::from_secs(5), |t| t.flag(client::client_flags::FLYING))
         .await?;
-    t.press("core:placement_mode");
-    t.frames(2).await?;
-    t.c().teleport(point(0.5, 0.0, 3.2));
     t.set(cell, "base:oak_planks_vertical_slab[facing=south]")
         .await?;
     t.op("put me 0 base:ladder 8").await?;

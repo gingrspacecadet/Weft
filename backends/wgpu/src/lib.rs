@@ -63,7 +63,7 @@ struct Pipeline {
 /// them gets a group with a blank in its place: wgpu refuses a texture bound while drawn to.
 struct Table {
     layout: wgpu::BindGroupLayout,
-    samplers: [wgpu::Sampler; 4],
+    samplers: [wgpu::Sampler; SAMPLER_COUNT],
     blank: wgpu::TextureView,
     views: Vec<Option<wgpu::TextureView>>,
     free: Vec<u32>,
@@ -118,6 +118,7 @@ struct Timer {
 struct Internal {
     /// Depth into a tightly packed buffer (`Cmd::CopyDepthToBuffer`).
     depth: wgpu::ComputePipeline,
+    depth_msaa: Option<wgpu::ComputePipeline>,
     /// Indirect draws past the count zeroed into `scratch`, where draws with a count don't work.
     /// With an empty group 0: its buffers are group 1, where every shader has them.
     compact: Option<(wgpu::ComputePipeline, wgpu::BindGroup)>,
@@ -142,6 +143,8 @@ pub struct WgpuBackend {
     buffers: Slab<Buffer>,
     textures: Slab<Texture>,
     pipelines: Slab<Pipeline>,
+    variants: PipelineVariants,
+    msaa_mask: u32,
     table: Table,
     /// Group 1 bind groups by what is in them, with the frame they were last used in.
     groups: HashMap<GroupKey, (wgpu::BindGroup, u64)>,
@@ -241,7 +244,11 @@ impl WgpuBackend {
             ));
         }
         let timing = F::TIMESTAMP_QUERY | F::TIMESTAMP_QUERY_INSIDE_ENCODERS | F::TIMESTAMP_QUERY_INSIDE_PASSES;
-        let wanted = F::PARTIALLY_BOUND_BINDING_ARRAY | F::MULTI_DRAW_INDIRECT_COUNT | F::VERTEX_WRITABLE_STORAGE | timing;
+        let wanted = F::PARTIALLY_BOUND_BINDING_ARRAY
+            | F::MULTI_DRAW_INDIRECT_COUNT
+            | F::VERTEX_WRITABLE_STORAGE
+            | F::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            | timing;
         let features = needed | (has & wanted);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("weft"),
@@ -263,6 +270,24 @@ impl WgpuBackend {
             .or_else(|| caps.formats.first().copied())
             .ok_or("the surface has no formats")?;
         let view_format = format.add_srgb_suffix();
+        let format_flags = |format: wgpu::TextureFormat| {
+            if features.contains(F::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+                adapter.get_texture_format_features(format).flags
+            } else {
+                format.guaranteed_format_features(features).flags
+            }
+        };
+        let color_flags = format_flags(view_format);
+        let depth_flags = format_flags(DEPTH);
+        use wgpu::TextureFormatFeatureFlags as Flags;
+        let mut msaa_mask = 1;
+        if color_flags.contains(Flags::MULTISAMPLE_RESOLVE) {
+            for (count, flag) in [(2, Flags::MULTISAMPLE_X2), (4, Flags::MULTISAMPLE_X4), (8, Flags::MULTISAMPLE_X8)] {
+                if (color_flags & depth_flags).contains(flag) {
+                    msaa_mask |= count;
+                }
+            }
+        }
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             usage |= wgpu::TextureUsages::COPY_SRC;
@@ -294,7 +319,7 @@ impl WgpuBackend {
             },
             count: std::num::NonZeroU32::new(MAX_TEXTURES),
         }];
-        for i in 0..4 {
+        for i in 0..SAMPLER_COUNT as u32 {
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding: 1 + i,
                 visibility: all,
@@ -303,10 +328,12 @@ impl WgpuBackend {
             });
         }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("textures"), entries: &entries });
-        let sampler = |filter: wgpu::FilterMode, mips: bool| {
+        let sampler = |filter: wgpu::FilterMode, address: wgpu::AddressMode, mips: bool| {
             // The filtered sampler gets anisotropy: block faces at grazing angles stay sharp.
             let aniso = filter == wgpu::FilterMode::Linear && mips;
             device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: address,
+                address_mode_v: address,
                 mag_filter: filter,
                 min_filter: filter,
                 mipmap_filter: if mips { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest },
@@ -315,11 +342,13 @@ impl WgpuBackend {
                 ..Default::default()
             })
         };
+        use wgpu::{AddressMode, FilterMode};
         let samplers = [
-            sampler(wgpu::FilterMode::Nearest, false),
-            sampler(wgpu::FilterMode::Linear, false),
-            sampler(wgpu::FilterMode::Nearest, true),
-            sampler(wgpu::FilterMode::Linear, true),
+            sampler(FilterMode::Nearest, AddressMode::ClampToEdge, false),
+            sampler(FilterMode::Linear, AddressMode::ClampToEdge, false),
+            sampler(FilterMode::Nearest, AddressMode::ClampToEdge, true),
+            sampler(FilterMode::Linear, AddressMode::ClampToEdge, true),
+            sampler(FilterMode::Linear, AddressMode::Repeat, true),
         ];
         let blank = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -339,6 +368,7 @@ impl WgpuBackend {
         let count_draws = features.contains(F::MULTI_DRAW_INDIRECT_COUNT) && info.backend != wgpu::Backend::Dx12;
         let internal = Internal {
             depth: internal_pipeline(&device, "depth copy", DEPTH_COPY)?,
+            depth_msaa: None,
             compact: if count_draws {
                 None
             } else {
@@ -391,6 +421,8 @@ impl WgpuBackend {
             buffers: Slab::default(),
             textures: Slab::default(),
             pipelines: Slab::default(),
+            variants: PipelineVariants::default(),
+            msaa_mask,
             table: Table {
                 layout,
                 samplers,
@@ -835,7 +867,9 @@ impl Backend for WgpuBackend {
     fn create_texture(&mut self, desc: &TextureDesc, label: &str) -> TextureId {
         use wgpu::TextureUsages as U;
         let depth = desc.format == Format::Depth32;
-        let usage = if depth {
+        let usage = if desc.samples > 1 {
+            U::RENDER_ATTACHMENT | if depth { U::TEXTURE_BINDING } else { U::empty() }
+        } else if depth {
             U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC
         } else if desc.render_target {
             U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT | U::COPY_SRC
@@ -846,14 +880,14 @@ impl Backend for WgpuBackend {
             label: Some(label),
             size: wgpu::Extent3d { width: desc.width, height: desc.height, depth_or_array_layers: 1 },
             mip_level_count: desc.mips,
-            sample_count: 1,
+            sample_count: desc.samples,
             dimension: wgpu::TextureDimension::D2,
             format: self.format(desc.format),
             usage,
             view_formats: &[],
         });
         let view = raw.create_view(&Default::default());
-        let index = if depth {
+        let index = if depth || desc.samples > 1 {
             u32::MAX
         } else {
             let t = &mut self.table;
@@ -897,7 +931,18 @@ impl Backend for WgpuBackend {
         }
     }
 
-    fn create_pipeline(&mut self, desc: &PipelineDesc) -> Result<PipelineId, Error> {
+    fn msaa_samples(&self, requested: u32) -> u32 {
+        [8, 4, 2]
+            .into_iter()
+            .find(|&n| n <= requested && self.msaa_mask & n != 0)
+            .unwrap_or(1)
+    }
+
+    fn pipeline_variants(&mut self) -> &mut PipelineVariants {
+        &mut self.variants
+    }
+
+    fn create_graphics_pipeline(&mut self, desc: &PipelineDesc, samples: u32) -> Result<PipelineId, Error> {
         let module = self.shader_module(desc.shader);
         let stages: Vec<&str> = std::iter::once(desc.vertex).chain(desc.fragment).collect();
         let (layout, group) = self.layout_for(desc.shader, &stages, desc.label);
@@ -949,7 +994,7 @@ impl Backend for WgpuBackend {
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
-                    multisample: Default::default(),
+                    multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
                     fragment: desc.fragment.map(|f| wgpu::FragmentState {
                         module: &module,
                         entry_point: Some(f),
@@ -980,7 +1025,7 @@ impl Backend for WgpuBackend {
         Ok(self.add_pipeline(Kind::Compute(raw), desc.shader, group, desc.label))
     }
 
-    fn destroy_pipeline(&mut self, pipeline: PipelineId) {
+    fn destroy_pipeline_raw(&mut self, pipeline: PipelineId) {
         if self.pipelines.remove(pipeline.0).is_some() {
             self.groups.retain(|k, _| k.0 != pipeline.0);
         }
@@ -1038,23 +1083,26 @@ impl Backend for WgpuBackend {
         }
         let mut bound = Bound::default();
         let mut pass = Pass::None;
+        let mut samples = 1;
         let mut read_back: Vec<u32> = Vec::new();
         let mut compacted: Vec<u64> = Vec::new();
         for (i, cmd) in list.cmds.iter().enumerate() {
             match *cmd {
-                Cmd::BeginPass { color, depth } => {
+                Cmd::BeginPass { color, depth, resolve } => {
                     // The encoder is free again once the pass before is gone.
                     drop(std::mem::replace(&mut pass, Pass::None));
                     compacted = self.compact_draws(&mut enc, &list.cmds[i..]);
                     compacted.reverse();
                     let mut size = (self.config.width, self.config.height);
                     let mut without = u32::MAX;
+                    samples = 1;
                     let color = color.map(|(target, clear)| {
                         let view = match target {
                             Target::Surface => surface_view.clone(),
                             Target::Texture(t) => {
                                 let t = self.textures.get(t.0);
                                 size = (t.desc.width, t.desc.height);
+                                samples = t.desc.samples;
                                 without = t.index;
                                 t.view.clone()
                             }
@@ -1068,15 +1116,25 @@ impl Backend for WgpuBackend {
                     let depth = depth.map(|(t, clear)| {
                         let t = self.textures.get(t.0);
                         size = (t.desc.width, t.desc.height);
+                        samples = t.desc.samples;
                         (t.view.clone(), clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear))
                     });
+                    let resolve_view = resolve.map(|target| match target {
+                        Target::Surface => surface_view.clone(),
+                        Target::Texture(id) => {
+                            let tex = self.textures.get(id.0);
+                            without = tex.index;
+                            tex.view.clone()
+                        }
+                    });
+                    let store = if resolve.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store };
                     let colors = [color
                         .as_ref()
                         .map(|(view, load)| wgpu::RenderPassColorAttachment {
                             view,
                             depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: *load, store: wgpu::StoreOp::Store },
+                            resolve_target: resolve_view.as_ref(),
+                            ops: wgpu::Operations { load: *load, store },
                         })];
                     let p = enc
                         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1097,9 +1155,15 @@ impl Backend for WgpuBackend {
                     pass = Pass::Render { pass: p, without, size };
                     bound.stale = [true; 4];
                 }
-                Cmd::EndPass => pass = Pass::None,
+                Cmd::EndPass => {
+                    pass = Pass::None;
+                    samples = 1;
+                }
                 Cmd::SetPipeline(p) => {
-                    bound.pipeline = Some(p.0);
+                    let pipeline = self
+                        .pipeline_for_pass(p, samples)
+                        .expect("create multisampled pipeline");
+                    bound.pipeline = Some(pipeline.0);
                     bound.stale = [true, true, true, bound.stale[3]];
                 }
                 Cmd::BindBuffer { binding, buffer, offset, size } => {
@@ -1197,7 +1261,15 @@ impl Backend for WgpuBackend {
                     pass = Pass::None;
                     self.written(buffer.0, &mut read_back);
                     let t = self.textures.get(depth.0);
-                    let layout = self.internal.depth.get_bind_group_layout(0);
+                    let pipeline = if t.desc.samples > 1 {
+                        self.internal.depth_msaa.get_or_insert_with(|| {
+                            internal_pipeline(&self.device, "MSAA depth copy", &multisample_depth_source(0))
+                                .expect("create MSAA depth copy")
+                        })
+                    } else {
+                        &self.internal.depth
+                    };
+                    let layout = pipeline.get_bind_group_layout(0);
                     let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
                         layout: &layout,
@@ -1214,7 +1286,7 @@ impl Backend for WgpuBackend {
                         ],
                     });
                     let mut cp = enc.begin_compute_pass(&Default::default());
-                    cp.set_pipeline(&self.internal.depth);
+                    cp.set_pipeline(pipeline);
                     cp.set_bind_group(0, &group, &[]);
                     cp.dispatch_workgroups(t.desc.width.div_ceil(8), t.desc.height.div_ceil(8), 1);
                 }

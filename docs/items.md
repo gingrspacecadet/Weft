@@ -280,6 +280,10 @@ r.item(&WAND).use_priority(10);
 
 The clips, poses and where the item sits in the hand are in [models](models.md#items-in-the-hand).
 
+Use `.use_first()` to give the item a chance before the clicked block. Returning false lets the block handle the click. On a `.use_until_released()` item, `on_use` runs once at the start and can decline the hold. Read `u.sneaking()` for the sneak key even when the player is flying.
+
+Inside `.condition(|stack, looks| ...)`, `looks.hide_bone("lid")` hides the named bone and its children for this stack. Call it again for another subtree. Use it for a model with optional parts.
+
 ## Stacks with their own data
 
 ```rust

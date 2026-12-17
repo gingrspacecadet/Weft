@@ -81,7 +81,7 @@ pub struct DimTops {
     changed: Vec<IVec2>,
     edited_scatter: FxHashMap<IVec2, Vec<u32>>,
     rebuild: Rebuild,
-    dirty: bool,
+    dirty: FxHashSet<IVec3>,
 }
 
 #[derive(Default)]
@@ -195,7 +195,8 @@ impl DimTops {
             .entry(col)
             .or_default()
             .insert(pos.y, Arc::new(tops));
-        self.dirty = true;
+        self.dirty
+            .insert(pos.div_euclid(IVec3::splat(crate::saves::REGION)));
         match &mut self.rebuild {
             Rebuild::Deferred => return,
             Rebuild::Running { saved, .. } => {
@@ -517,48 +518,80 @@ impl DimTops {
             .collect()
     }
 
-    /// Written by world ids, lz4 packed.
+    /// Written by world ids, lz4 packed. A region contains all its saved cubes.
     pub fn write(&mut self, path: &Path, world_id: &mut impl FnMut(u32) -> u32) {
-        if !self.dirty {
+        use crate::saves::REGION;
+        if self.dirty.is_empty() {
             return;
         }
-        self.dirty = false;
-        let mut b: Vec<u8> = MAGIC.to_vec();
-        for (col, list) in self.cubes.iter() {
-            for (y, tops) in list {
-                for v in [col.x, *y, col.y] {
-                    b.extend_from_slice(&v.to_le_bytes());
-                }
-                for i in 0..256 {
-                    let rs = tops.column(i);
-                    b.push(rs.len() as u8);
-                    for r in rs {
-                        b.extend_from_slice(&[r.bottom as u8, r.top as u8]);
-                        b.extend_from_slice(&world_id(r.block).to_le_bytes());
-                        b.extend_from_slice(&r.light.to_le_bytes());
+        let dir = path.with_extension("");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::error!("creating {}: {e}", dir.display());
+            return;
+        }
+        let mut b = Vec::new();
+        self.dirty.retain(|&region| {
+            b.clear();
+            b.extend_from_slice(MAGIC);
+            let lo = region * REGION;
+            let hi = lo + IVec3::splat(REGION - 1);
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    let col = IVec2::new(x, z);
+                    let Some(list) = self.cubes.get(&col) else { continue };
+                    for (y, tops) in list.range(lo.y..=hi.y) {
+                        for v in [col.x, *y, col.y] {
+                            b.extend_from_slice(&v.to_le_bytes());
+                        }
+                        for i in 0..256 {
+                            let rs = tops.column(i);
+                            b.push(rs.len() as u8);
+                            for r in rs {
+                                b.extend_from_slice(&[r.bottom as u8, r.top as u8]);
+                                b.extend_from_slice(&world_id(r.block).to_le_bytes());
+                                b.extend_from_slice(&r.light.to_le_bytes());
+                            }
+                        }
                     }
                 }
             }
-        }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(path, lz4_flex::compress_prepend_size(&b)) {
-            log::error!("saving {}: {e}", path.display());
-        }
+            let file = dir.join(format!("{}.{}.{}.bin", region.x, region.y, region.z));
+            let tmp = file.with_extension("tmp");
+            if let Err(e) = std::fs::write(&tmp, lz4_flex::compress_prepend_size(&b)).and_then(|()| std::fs::rename(&tmp, &file)) {
+                log::error!("saving {}: {e}", file.display());
+                return true;
+            }
+            false
+        });
     }
 
-    /// Read the saved runs. A file of another layout is left out: its
-    /// columns come back as their cubes are saved again.
+    /// Older worlds keep their original index as a base. Region files override it.
     pub fn read(path: &Path, runtime_id: &mut impl FnMut(u32) -> u32) -> DimTops {
+        let mut tops = DimTops::default();
+        tops.read_file(path, runtime_id);
+        if let Ok(files) = std::fs::read_dir(path.with_extension("")) {
+            for file in files.flatten() {
+                let file = file.path();
+                if file.extension().is_some_and(|ext| ext == "bin") {
+                    tops.read_file(&file, runtime_id);
+                }
+            }
+        }
+        if !tops.cubes.is_empty() {
+            tops.rebuild = Rebuild::Deferred;
+        }
+        tops
+    }
+
+    fn read_file(&mut self, path: &Path, runtime_id: &mut impl FnMut(u32) -> u32) {
         let Some(b) = std::fs::read(path)
             .ok()
             .and_then(|raw| lz4_flex::decompress_size_prepended(&raw).ok())
         else {
-            return DimTops::default();
+            return;
         };
-        let Some(mut r) = b.strip_prefix(MAGIC) else { return DimTops::default() };
-        let mut cubes = FxHashMap::<_, BTreeMap<_, _>>::default();
+        let Some(mut r) = b.strip_prefix(MAGIC) else { return };
+        let cubes = Arc::make_mut(&mut self.cubes);
         let u32_ = |r: &mut &[u8]| -> Option<u32> {
             let (v, rest) = r.split_first_chunk::<4>()?;
             *r = rest;
@@ -589,7 +622,5 @@ impl DimTops {
                 .or_default()
                 .insert(y as i32, Arc::new(CubeTops { at, runs }));
         }
-        let rebuild = if cubes.is_empty() { Rebuild::Ready } else { Rebuild::Deferred };
-        DimTops { cubes: Arc::new(cubes), rebuild, ..DimTops::default() }
     }
 }

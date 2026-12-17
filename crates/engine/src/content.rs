@@ -324,6 +324,7 @@ impl StateInfo {
 /// A block's callbacks (`abi::comp::block`), each with the mod it runs as.
 #[derive(Clone, Copy, Default)]
 pub struct BlockCallbacks {
+    pub preview_placement: Option<(ModId, Callback)>,
     pub on_use: Option<(ModId, Callback)>,
     pub on_neighbor: Option<(ModId, Callback)>,
     pub on_scheduled: Option<(ModId, Callback)>,
@@ -971,6 +972,7 @@ pub struct Ids {
     pub attack_speed: Option<u32>,
     pub use_ticks: Option<u32>,
     pub sweeps: Option<u32>,
+    pub use_first: Option<u32>,
     pub no_creative_break: Option<u32>,
     pub body_grab: Option<u32>,
     pub inventory: Option<u32>,
@@ -2974,6 +2976,7 @@ fn component_ids(components: &Components) -> Ids {
         attack_speed: id(abi::comp::ATTACK_SPEED),
         use_ticks: id(abi::comp::USE_TICKS),
         sweeps: id(abi::comp::SWEEPS),
+        use_first: id(abi::comp::USE_FIRST),
         no_creative_break: id(abi::comp::NO_CREATIVE_BREAK),
         body_grab: id("body_grab"),
         inventory: id(abi::comp::INVENTORY),
@@ -3281,6 +3284,28 @@ fn freeze_features(
         };
         let mut variants: Vec<(u32, u32)> = Vec::new();
         for v in e.or::<Vec<abi::Variant>>(f::REPLACES_WITH, Vec::new()) {
+            if let (Some(host), Some(prefix)) =
+                (v.name.strip_prefix('#').and_then(|t| t.strip_suffix('*')), v.block.strip_prefix('#').and_then(|t| t.strip_suffix('*')))
+            {
+                for (i, tag) in look.components.names.iter().enumerate() {
+                    let Some(suffix) = tag.strip_prefix(prefix) else { continue };
+                    let mut targets = block_defs
+                        .iter()
+                        .filter(|d| look.components.has(comps::BLOCK, d.first_state, i as u32));
+                    let Some(target) = targets.next() else { continue };
+                    if targets.next().is_some() {
+                        errors.push(format!("{what}: more than one replacement block tagged #{tag}"));
+                        continue;
+                    }
+                    let name = format!("{host}{suffix}");
+                    if look.components.id(&name).is_some()
+                        && let Some(m) = look.matcher(matchers, &format!("#{name}"), &what, errors)
+                    {
+                        variants.push((m, target.first_state));
+                    }
+                }
+                continue;
+            }
             let Some(b) = look.first_state(&v.block) else {
                 errors.push(format!("{what}: replaces_with: unknown block {}", v.block));
                 continue;

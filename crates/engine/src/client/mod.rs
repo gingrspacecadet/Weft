@@ -2202,7 +2202,13 @@ impl Client {
             .filter(|_| !held.is_empty() && !self.mode.has(crate::tag_bits::game_mode::NO_PLACE))?;
         // A block that takes the click itself goes first.
         let clicked = c.block_of(hit.state);
-        if clicked.usable() && (!sneak || clicked.sneak_use == weft_abi::sneak_use::ALWAYS) {
+        if let Some((owner, cb)) = clicked.cb.preview_placement {
+            let mut a = weft_abi::PreviewPlacement { state: hit.state, item: held, face: hit.face, sneaking: sneak as u8, show: 0 };
+            crate::host::invoke(owner, cb, &mut a);
+            if a.show == 0 {
+                return None;
+            }
+        } else if clicked.usable() && (!sneak || clicked.sneak_use == weft_abi::sneak_use::ALWAYS) {
             return None;
         }
         let replaceable = |s: u32| c.states[s as usize].flags & bf::REPLACEABLE != 0;
@@ -2649,11 +2655,12 @@ impl Client {
         self.meshes.extend(later);
         // Uploads too, oldest first; the rest wait for the next frame (dropped if their cube
         // changed or left meanwhile). Edits and what is around the player go right away.
+        let start = Instant::now();
         if !self.meshes.is_empty() {
             gpu.prepare_uploads();
         }
-        let start = Instant::now();
-        while start.elapsed() < self.budget {
+        let remaining = (self.budget * 2).saturating_sub(std::time::Duration::from_secs_f64(self.spent));
+        while start.elapsed() < self.budget.min(remaining) {
             let Some(r) = self.meshes.pop_front() else { break };
             if self.world.current(&r) {
                 self.render.upload(gpu, textures, (0, r.pos), &r.mesh);
@@ -3167,6 +3174,8 @@ impl Client {
             if mine && seat.is_some() && e.vehicle != seat {
                 self.player.riding = None;
                 self.player.support = None;
+                self.player.pose = Pose::STAND;
+                self.player.sprinting = false;
             }
             e.vehicle = seat;
         } else if comp == stuck {

@@ -33,6 +33,36 @@ fn tab_title(cx: &BuildCx, name: &str) -> Vec<Span> {
     text::Name::Tab(name.to_string()).spans(cx.lang, Some(cx.input))
 }
 
+fn item_matches(cx: &BuildCx, i: u32, filter: &str) -> bool {
+    filter.is_empty()
+        || content().items[i as usize]
+            .name
+            .to_lowercase()
+            .contains(filter)
+        || text::Name::Item(i)
+            .text(cx.lang)
+            .to_lowercase()
+            .contains(filter)
+}
+
+fn search_box(ui: &mut Ui, search: &Rc<RefCell<String>>, id: &str, width: f32, max: usize) {
+    let s = search.clone();
+    let input = ui.add(
+        Kind::Input {
+            value: search.borrow().clone(),
+            caret: search.borrow().chars().count(),
+            max,
+            area: None,
+            on_change: Some(Rc::new(move |ctx: &mut Ctx, v: &str| {
+                *s.borrow_mut() = v.to_string();
+                ctx.requests.push(Request::Rebuild);
+            })),
+        },
+        Style::default().h(14.0).w(width),
+    );
+    ui.set_id(input, id);
+}
+
 /// Tab row, search field and the items of the open tab (or of every tab matching the search) as
 /// a scrolling grid of creative entries.
 fn creative_panel(ui: &mut Ui, cx: &BuildCx, search: &Rc<RefCell<String>>, tab: &Rc<std::cell::Cell<usize>>) {
@@ -47,13 +77,7 @@ fn creative_panel(ui: &mut Ui, cx: &BuildCx, search: &Rc<RefCell<String>>, tab: 
         c.creative_tabs
             .iter()
             .flat_map(|t| t.items.iter().copied())
-            .filter(|&i| {
-                c.items[i as usize].name.to_lowercase().contains(&filter)
-                    || text::Name::Item(i)
-                        .text(cx.lang)
-                        .to_lowercase()
-                        .contains(&filter)
-            })
+            .filter(|&i| item_matches(cx, i, &filter))
             .collect()
     };
     let grid_w = 9.0 * 18.0 + crate::ui::Scrollbar::ROOM;
@@ -93,21 +117,7 @@ fn creative_panel(ui: &mut Ui, cx: &BuildCx, search: &Rc<RefCell<String>>, tab: 
         if let Some(t) = c.creative_tabs.get(open).filter(|_| filter.is_empty()) {
             ui.text(tab_title(cx, &t.name), "default");
         }
-        let s = search.clone();
-        let input = ui.add(
-            Kind::Input {
-                value: search.borrow().clone(),
-                caret: search.borrow().chars().count(),
-                max: 32,
-                area: None,
-                on_change: Some(Rc::new(move |ctx: &mut Ctx, v: &str| {
-                    *s.borrow_mut() = v.to_string();
-                    ctx.requests.push(Request::Rebuild);
-                })),
-            },
-            Style::default().h(14.0).w(162.0),
-        );
-        ui.set_id(input, "creative_search");
+        search_box(ui, search, "creative_search", 162.0, 32);
         let grid = ui.container(Style::default().h(18.0 * 8.0).scroll(), |ui| {
             for row in items.chunks(9) {
                 ui.container(Style::row(), |ui| {
@@ -395,10 +405,25 @@ impl ChatState {
         self.text = text.to_string();
         self.selected = 0;
         self.stem = None;
-        self.completion = text.strip_prefix('/').zip(client).map(|(line, c)| {
-            let mut comp = crate::commands::complete(content(), &c.server_commands, line, &c.players, c.permission, c.player.pos, c.target);
-            comp.from += 1;
-            comp
+        self.completion = client.and_then(|c| {
+            if let Some(line) = text.strip_prefix('/') {
+                let mut comp =
+                    crate::commands::complete(content(), &c.server_commands, line, &c.players, c.permission, c.player.pos, c.target);
+                comp.from += 1;
+                return Some(comp);
+            }
+            let word = text.rsplit(char::is_whitespace).next()?;
+            let prefix = word.strip_prefix('@')?.to_lowercase();
+            let from = text.len() - word.len();
+            let mut suggestions: Vec<_> = c
+                .players
+                .iter()
+                .filter(|p| p.to_lowercase().starts_with(&prefix))
+                .map(|p| crate::commands::Suggestion { value: format!("@{p}"), label: None })
+                .collect();
+            suggestions.sort_by(|a, b| a.value.cmp(&b.value));
+            suggestions.dedup();
+            Some(crate::commands::Completion { suggestions, from, hint: String::new() })
         });
     }
 }
@@ -757,6 +782,10 @@ impl Screen for RecipeView {
                 });
                 ui.set_id(next, "page_next");
                 ui.add(Kind::Container { class: None }, Style::default().w(12.0));
+                button(ui, cx, "recipes.items", &[], 70.0, |c| {
+                    c.requests
+                        .push(Request::Open(Box::new(ItemList::default())))
+                });
                 button(ui, cx, "recipes.tags", &[], 70.0, |c| c.requests.push(Request::Open(Box::new(TagList::default()))));
                 modui::parts(ui, cx.lang, Some(cx.input), cx.client, RECIPES, "buttons");
                 back_button(ui, cx, "menu.back", &[], 70.0, |c| c.requests.push(Request::Close));
@@ -982,7 +1011,7 @@ pub fn recipe_slot(
                 Rc::new(move |ctx: &mut Ctx| match tag {
                     Some(t) => ctx
                         .requests
-                        .push(Request::Open(Box::new(TagView { tag: t }))),
+                        .push(Request::Open(Box::new(ItemList { tag: Some(t), ..Default::default() }))),
                     None => {
                         let i = shown[(std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs()) as usize) % shown.len()];
                         ctx.requests
@@ -1051,21 +1080,7 @@ impl Screen for TagList {
         ui.root_style(Style::default().stretch());
         ui.panel("overlay", Style::default().grow().center().pad(10.0).gap(6.0), |ui| {
             label(ui, cx, "recipes.tags", &[], "title");
-            let f = self.filter.clone();
-            let input = ui.add(
-                Kind::Input {
-                    value: self.filter.borrow().clone(),
-                    caret: self.filter.borrow().chars().count(),
-                    max: 48,
-                    area: None,
-                    on_change: Some(Rc::new(move |ctx: &mut Ctx, v: &str| {
-                        *f.borrow_mut() = v.to_string();
-                        ctx.requests.push(Request::Rebuild);
-                    })),
-                },
-                Style::default().h(14.0).w(240.0),
-            );
-            ui.set_id(input, "tag_search");
+            search_box(ui, &self.filter, "tag_search", 240.0, 48);
             let list = ui.panel(
                 "panel",
                 Style::default()
@@ -1082,7 +1097,10 @@ impl Screen for TagList {
                         let b = ui.button(
                             "button",
                             Style::row().min_h(20.0).pad_xy(6.0, 4.0).stretch(),
-                            Rc::new(move |c: &mut Ctx| c.requests.push(Request::Open(Box::new(TagView { tag: t })))),
+                            Rc::new(move |c: &mut Ctx| {
+                                c.requests
+                                    .push(Request::Open(Box::new(ItemList { tag: Some(t), ..Default::default() })))
+                            }),
                             |ui| {
                                 ui.text(text::plain(&format!("#{}", c.components.names[t as usize])), "button");
                                 ui.spacer();
@@ -1100,39 +1118,55 @@ impl Screen for TagList {
 }
 
 /// The items carrying one tag; clicking one shows its recipes.
-pub struct TagView {
-    pub tag: u32,
+#[derive(Default)]
+pub(crate) struct ItemList {
+    tag: Option<u32>,
+    filter: Rc<RefCell<String>>,
 }
 
-impl Screen for TagView {
+impl Screen for ItemList {
     fn name(&self) -> &str {
-        "core:tag"
+        if self.tag.is_some() { "core:tag" } else { "core:items" }
     }
 
     fn build(&mut self, ui: &mut Ui, cx: &BuildCx) {
         use crate::registry::Ingredient;
         let c = content();
+        let filter = self.filter.borrow().to_lowercase();
         let items: Vec<u32> = (1..c.items.len() as u32)
-            .filter(|&i| c.components.has(crate::components::ITEM, i, self.tag))
+            .filter(|&i| {
+                self.tag
+                    .is_none_or(|tag| c.components.has(crate::components::ITEM, i, tag))
+                    && item_matches(cx, i, &filter)
+            })
             .collect();
-        let name = c
-            .components
-            .names
-            .get(self.tag as usize)
-            .cloned()
-            .unwrap_or_default();
         ui.root_style(Style::default().stretch());
         ui.panel("overlay", Style::default().grow().center().pad(10.0).gap(6.0), |ui| {
-            ui.text(text::plain(&format!("#{name}")), "title");
-            ui.panel("panel", Style::default().pad(7.0).gap(1.0), |ui| {
-                for row in items.chunks(9) {
-                    ui.container(Style::row().gap(1.0), |ui| {
-                        for &i in row {
-                            recipe_slot(ui, cx.lang, cx.input, &Ingredient::Item(i), 1, 1.0);
-                        }
-                    });
-                }
-            });
+            if let Some(tag) = self.tag {
+                ui.text(text::plain(&format!("#{}", c.components.names[tag as usize])), "title");
+            } else {
+                label(ui, cx, "recipes.items", &[], "title");
+            }
+            search_box(ui, &self.filter, "item_search", 176.0, 48);
+            ui.panel(
+                "panel",
+                Style::default()
+                    .pad(7.0)
+                    .gap(1.0)
+                    .w(200.0)
+                    .h(0.0)
+                    .grow()
+                    .scroll(),
+                |ui| {
+                    for row in items.chunks(9) {
+                        ui.container(Style::row().gap(1.0), |ui| {
+                            for &i in row {
+                                recipe_slot(ui, cx.lang, cx.input, &Ingredient::Item(i), 1, 1.0);
+                            }
+                        });
+                    }
+                },
+            );
             back_button(ui, cx, "menu.back", &[], 160.0, |c| c.requests.push(Request::Close));
         });
     }

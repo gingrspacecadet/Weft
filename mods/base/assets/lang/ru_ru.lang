@@ -718,3 +718,6 @@ block.base.sandstone_redstone_ore = Песчаниковая краснокам�
 block.base.bricks_wall = Кирпичная стена
 item.base.copper_shears = Медные ножницы
 block.base.seat = Сиденье
+storage.base.take_all = Забрать всё
+storage.base.store_all = Переложить основной инвентарь
+storage.base.sort_inventory = Сортировать основной инвентарь

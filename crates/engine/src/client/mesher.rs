@@ -580,11 +580,12 @@ fn connected_layers<'a>(
 ) -> impl Iterator<Item = crate::content::FaceLayer> + 'a {
     layers
         .iter()
-        .map(move |l| crate::content::FaceLayer { tex: ctm.resolve(c, n, x, y, z, dir, turn, l.tex, offset), tint: l.tint })
-        .chain(layers.iter().flat_map(move |l| {
-            ctm.overlays(c, n, x, y, z, dir, turn, l.tex, offset)
-                .map(|tex| crate::content::FaceLayer { tex, tint: l.tint })
-        }))
+        .map(move |&l| ctm.resolve(c, n, x, y, z, dir, turn, l, offset))
+        .chain(
+            layers
+                .iter()
+                .flat_map(move |&l| ctm.overlays(c, n, x, y, z, dir, turn, l, offset)),
+        )
 }
 
 /// What a face showing `tex` (toward `dir`) draws, bottom first. A texture not of the content's

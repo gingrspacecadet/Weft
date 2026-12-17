@@ -12,6 +12,8 @@ Recipe kinds are registered too (`r.recipe_kind`), a furnace is just a kind with
 What else a recipe gives besides its result is loot pools: `.extra(Pool::new()..)` is rolled the way a loot table is, and `.output("slag", 1)` and `.output_chance("diamond", 1, 0.05)` are pools made for you. The recipe viewer shows each item with its chance, and `recipe.roll(&w)` gives what one run brings.\
 A recipe is named after its kind and output in the namespace of the mod making it: base's crafting recipe for torches is `base:crafting/torch`, a second one of base's for torches `base:crafting/torch/2`, and so on in the order it makes them; `.named("torch_from_coal")` gives it one of your choice. By that name other mods change it like anything else: `r.remove(&Recipe::named("base:crafting/torch"))`, or `r.edit(&SMELTING_ALL).hidden()` with `static SMELTING_ALL: Recipe = Recipe::named("base:smelting/*")`.
 
+`recipe.roll(&w)` includes the main output once along with rolled extras. Use `recipe.roll_extras(&w)` when your machine already handed out the main output.
+
 ## Loot
 
 `r.loot(&RUBY_ORE).pool(Pool::new().when(Cond::harvested()).rolls(1, 2).item("ruby"))` (a block's or entity's table is what it drops, `LootTable::named(..)` is a table of its own)\

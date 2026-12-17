@@ -278,17 +278,12 @@ pub fn register(r: &mut Registry) {
         (&DIAMOND_ORE, "diamond", 16, 1, 6, 0.5),
         (&COPPER_ORE, "copper", 96, 5, 10, 0.0),
     ] {
-        let mut vein = r
-            .ore(ore)
+        base_api::ores::vein(r, ore, material)
             .y(i32::MIN, max_y)
             .per_cube(veins)
             .vein_size(size)
-            .replaces("#stone_ore_replaceables")
             .exposed(exposed)
             .stage(abi::stage::POST_PROCESS);
-        for rock in ["granite", "marble", "basalt", "sandstone"] {
-            vein = vein.replaces_with(rock, Block::generated(format!("{}_{}_ore", rock, material)));
-        }
     }
 
     // The overworld's shape. Other mods add to it by these names (`base:desert`, `base:mountains`).
@@ -403,6 +398,13 @@ pub fn register(r: &mut Registry) {
                 .height(SEA - 3..=SEA)
                 .continent(..0.28)
                 .field("base:shore", 0.10..),
+        )
+        .rule(
+            BiomeRule::new("ocean")
+                .named("sandy_shelf")
+                .height(..SEA)
+                .field("base:shore", 0.0..)
+                .surface("sand", "sand", 3),
         )
         .rule(
             BiomeRule::new("ocean")

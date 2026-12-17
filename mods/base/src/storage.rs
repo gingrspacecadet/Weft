@@ -17,6 +17,24 @@ pub fn register(r: &mut Registry) {
         ui.icon_button("base:gui/icon_sort", 8.0, 8.0, S::default().tooltip("storage.base.sort"), |c| {
             c.client().menu_sort(None);
         });
+        if ui
+            .view()
+            .client()
+            .menu()
+            .is_some_and(|m| m.sortable_container != 0)
+            && let Some(group) = ui.view().client().menu_group("core:inventory")
+        {
+            ui.icon_button("base:gui/icon_put_away", 8.0, 8.0, S::default().tooltip("storage.base.take_all"), |c| {
+                c.client().menu_transfer(None);
+            });
+            let main = Some(group.start);
+            ui.icon_button("base:gui/icon_sort", 8.0, 8.0, S::default().tooltip("storage.base.sort_inventory"), move |c| {
+                c.client().menu_sort(main);
+            });
+            ui.icon_button("base:gui/icon_put_away", 8.0, 8.0, S::default().tooltip("storage.base.store_all"), move |c| {
+                c.client().menu_transfer(main);
+            });
+        }
         ui.icon_button("base:gui/icon_put_away", 8.0, 8.0, S::default().tooltip("storage.base.deposit"), |c| {
             c.client().send(&DEPOSIT, &())
         });

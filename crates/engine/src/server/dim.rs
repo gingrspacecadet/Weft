@@ -2,6 +2,7 @@ use crate::world::placement::{CellLayout, Part};
 use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::tag_bits::damage as df;
 use crate::tag_bits::entity as ef;
@@ -20,6 +21,7 @@ use crate::world::light::{self, CubeMap, Lighter};
 use crate::world::{Cube, Rng, cube_of, local_index};
 
 const MAX_NEIGHBOR_UPDATES: usize = 1 << 16;
+const GROWTH_BUDGET: Duration = Duration::from_millis(4);
 /// Missed ticks are made up in at most this many parts, all in one tick (`run_systems`).
 const CATCH_UP_PARTS: u64 = 20;
 const ITEM_LIFETIME: u64 = crate::world::TPS as u64 * 60 * 5;
@@ -827,7 +829,7 @@ impl Dim {
                     light::SkyBelow::Partial => false,
                 });
         // What time acts on continues from when the cube was last simulated: steps due while it
-        // was away run in the next tick, in order. Spreading and covered blocks only in cubes
+        // was away run in order across subsequent ticks. Spreading and covered blocks only in cubes
         // that were saved with some: freshly generated terrain stays as generated until
         // something changes near it (a cliff of dirt does not start greening everywhere at once,
         // which kept every new area remeshing).
@@ -904,6 +906,27 @@ impl Dim {
                 inside.entry(cp).or_default().push(e.id);
             }
         }
+        // An unloaded cube must still catch up on the growth left in the queue.
+        let mut growth_checkpoints = FxHashMap::<IVec3, u64>::default();
+        if self
+            .space
+            .growth_queue
+            .peek()
+            .is_some_and(|entry| entry.0.0 <= self.time)
+        {
+            for (&block, &at) in &self.space.growth {
+                if at <= self.time {
+                    let pos = cube_of(block);
+                    if gone.contains(&pos) {
+                        let through = at.saturating_sub(1).max(1);
+                        growth_checkpoints
+                            .entry(pos)
+                            .and_modify(|old| *old = (*old).min(through))
+                            .or_insert(through);
+                    }
+                }
+            }
+        }
         let mut grew = false;
         let mut gone: Vec<IVec3> = gone.into_iter().collect();
         gone.sort_unstable_by_key(|p| (p.x, p.y, p.z));
@@ -926,7 +949,8 @@ impl Dim {
             // Only cubes where something happened are saved; the rest generate again the same.
             // Saved ones keep the time their growing blocks were simulated to, to catch up later
             // (untouched ones start growing again when they come back, like vanilla's).
-            let grows = cube.palette().iter().any(|&s| c.lives(s));
+            let pending = growth_checkpoints.remove(&pos);
+            let grows = pending.is_some() || cube.palette().iter().any(|&s| c.lives(s));
             grew |= grows;
             let modified = self.space.modified.remove(&pos);
             let on_disk = self.on_disk.remove(&pos);
@@ -940,7 +964,7 @@ impl Dim {
                     .any(|t| cube_of(IVec3::from_array(t.0.1)) == pos)
             {
                 if grows {
-                    Arc::make_mut(&mut cube).ticked = self.time;
+                    Arc::make_mut(&mut cube).ticked = pending.unwrap_or(self.time);
                 }
                 out.push((pos, cube, inside));
             }
@@ -3620,13 +3644,15 @@ impl Dim {
             },
             Then::Break => self.break_off(space_id, c, p, part),
             Then::Shed(into) => {
+                // Pieces already name air as the remainder after the last side comes off.
+                let gone = c.states[part as usize].sides != 0 && c.states[into as usize].sides == 0;
+                let left = if gone { AIR } else { into };
                 let alone = c.states[part as usize]
                     .pieces
                     .iter()
-                    .find(|pc| pc.left == into)
+                    .find(|pc| pc.left == left)
                     .map(|pc| pc.alone);
-                let gone = c.states[part as usize].sides != 0 && c.states[into as usize].sides == 0;
-                self.replace_part(space_id, c, p, part, if gone { AIR } else { into });
+                self.replace_part(space_id, c, p, part, left);
                 self.block_dust(space_id, c, p, part);
                 if let Some(alone) = alone {
                     self.drop_block_loot(space_id, c, p, alone, ItemStack::EMPTY, false, 0);
@@ -4198,10 +4224,21 @@ impl Dim {
     /// What time does comes due, in time order (catching up on unloaded time included): of the
     /// cell's chances one is picked by how often it comes, and done if it holds then.
     fn grow(&mut self, space_id: u64, c: &'static Content) {
+        let mut deadline = None;
+        let mut batch_left = 0;
         while let Some(&Reverse((at, x, y, z))) = self.space(space_id).growth_queue.peek() {
             if at > self.time {
                 break;
             }
+            // Check the clock in batches, including when pruning stale entries.
+            if batch_left == 0 {
+                let now = Instant::now();
+                if now >= *deadline.get_or_insert(now + GROWTH_BUDGET) {
+                    break;
+                }
+                batch_left = 16;
+            }
+            batch_left -= 1;
             self.space_mut(space_id).growth_queue.pop();
             let p = IVec3::new(x, y, z);
             if self.space(space_id).growth.get(&p) != Some(&at) {
