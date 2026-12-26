@@ -15,6 +15,8 @@ static CAVE_DRONE: Sound = Sound::named("cave_drone");
 static CAVE_AMBIENCE: Music = Music::named("cave_ambience");
 static MOUNTAIN_WIND: Music = Music::named("mountain_wind");
 
+pub(super) static EAT: Sound = Sound::named("player.eat");
+
 pub fn register(r: &mut Registry) {
     for g in ["stone", "wood", "gravel", "grass", "sand", "glass", "cloth"] {
         let files = |kind: &str| {
@@ -61,6 +63,7 @@ pub fn register(r: &mut Registry) {
             .volume(0.6)
             .pitch(0.5, 0.55);
     }
+
     r.music(&SHEEP)
         .tracks(&["music/418DreamingSheep"])
         .when(&conditions::SURFACE);
@@ -147,4 +150,14 @@ pub fn register(r: &mut Registry) {
         .spot(&CAVE_DRONE)
         .spot_every(60.0, 120.0)
         .spot_distance(0.0, 0.0);
+
+    r.sound(&EAT)
+        .files(&[
+            "eat/eat1",
+            "eat/eat2",
+            "eat/eat3",
+        ])
+        .category(&sound_categories::PLAYERS)
+        .range(16.0)
+        .pitch(0.85, 1.15);
 }

@@ -4,6 +4,7 @@
 use weft_sdk::*;
 
 use crate::items::{ARMOR, ARMOR_PIECE, ARMOR_TOUGHNESS, FOOD};
+use crate::sounds::EAT;
 
 pub use base_api::{
     components::{HUNGER, Hunger},
@@ -306,6 +307,10 @@ fn air_bubbles(air: f32) -> f32 {
 fn tick_players(w: &World) {
     for id in w.players() {
         let Some(mut st) = w.entity(id) else { continue };
+        if st.using != 0 && FOOD.on_item(st.using).is_some() && st.using_ticks > 0 && st.using_ticks % 4 == 0 {
+            w.play_sound(&EAT, st.pos, 0.8);
+        }
+
         if w.outside_survival(id) {
             // Nothing takes the breath here, and what was used comes back.
             if w.component(id, &HUNGER).is_some_and(|h| h.air < MAX_AIR) {
